@@ -21,23 +21,35 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-Provider = Literal["openrouter", "xai", "anthropic", "google"]
+Provider = Literal["openrouter", "xai", "anthropic", "google", "openai_compat"]
 
 
 # =============================================================================
 # v0 — multi-model fan-out
 # =============================================================================
 class ModelConfig(BaseModel):
-    id: str                       # short handle, e.g. "opus"
+    id: str                       # short handle, e.g. "staff"
     name: str                     # human name
     provider: Provider
-    model_id: str                 # provider catalog slug (CONFIRM against live catalog)
+    model_id: str                 # provider catalog slug (or ${ENV_VAR} for openai_compat)
     family: Optional[str] = None  # model family; one family = one red-team voice (derived from the slug if unset)
+    base_url: Optional[str] = None  # required for openai_compat (supports ${ENV_VAR})
+    api_key: Optional[str] = None   # optional per-model ${ENV_VAR} (else api_keys.<provider>)
     temperature: Optional[float] = 0.3
     max_tokens: int = 4096
     timeout: int = 120
     # "native" | "tool_use" | "prompt_parse"
     structured_output: Literal["native", "tool_use", "prompt_parse"] = "native"
+
+    @model_validator(mode="after")
+    def _openai_compat_requirements(self) -> "ModelConfig":
+        if self.provider == "openai_compat":
+            if not (self.base_url or "").strip():
+                raise ValueError("openai_compat provider requires base_url")
+            fam = (self.family or "").strip()
+            if not fam or "${" in fam:
+                raise ValueError("openai_compat provider requires a concrete family (no ${...} template)")
+        return self
 
 
 class AdvisoryResponse(BaseModel):

@@ -24,9 +24,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _TEST_CONFIG_YAML = """\
 api_keys:
+  openai_compat: ${VIS_STAFF_API_KEY}
   google: ${GEMINI_API_KEY}
 
 models:
+  - id: staff
+    name: Custom Staff Model
+    provider: openai_compat
+    base_url: ${VIS_STAFF_BASE_URL}
+    api_key: ${VIS_STAFF_API_KEY}
+    model_id: ${VIS_STAFF_MODEL_ID}
+    family: custom-staff
+    temperature: 0.3
+    timeout: 180
   - id: neon
     name: Gemini 4 Neon
     provider: google
@@ -46,8 +56,8 @@ defaults:
   timeout: 180
   max_tokens: 4096
   draft_max_tokens: 16000
-  staff_model: neon
-  red_team: [hydrogen]
+  staff_model: staff
+  red_team: [neon, hydrogen]
 """
 
 
@@ -72,7 +82,10 @@ async def open_mcp_session(cases_dir: Path, config_path: Path, strip_keys: bool 
     env["VIS_CASES_DIR"] = str(cases_dir)
     env["VIS_CONFIG"] = str(config_path)
     if strip_keys:
-        for key in ("GEMINI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "ANTHROPIC_API_KEY"):
+        for key in (
+            "GEMINI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "ANTHROPIC_API_KEY",
+            "VIS_STAFF_BASE_URL", "VIS_STAFF_API_KEY", "VIS_STAFF_MODEL_ID",
+        ):
             env.pop(key, None)
     params = StdioServerParameters(
         command=sys.executable,

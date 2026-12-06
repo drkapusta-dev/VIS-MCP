@@ -270,3 +270,39 @@ def test_quick_vis_google_neon_staff_and_hydrogen_red_team(store):
     record = store.load("quick-google-001")
     assert [r.scorer_id for r in record.case.red_team] == ["hydrogen"]
     assert [r.family for r in record.case.red_team] == ["google-hydrogen"]
+
+
+def test_custom_staff_voice_and_red_team_family_isolation(tmp_path):
+    store = vis_case.CaseStore(tmp_path / "cases")
+    staff = ModelConfig(
+        id="staff",
+        name="Custom Staff Model",
+        provider="openai_compat",
+        base_url="${VIS_STAFF_BASE_URL}",
+        api_key="${VIS_STAFF_API_KEY}",
+        model_id="${VIS_STAFF_MODEL_ID}",
+        family="custom-staff",
+    )
+    neon = ModelConfig(
+        id="neon", name="Gemini 4 Neon", provider="google",
+        model_id="gemini-4-neon", family="google-neon",
+    )
+    hydrogen = ModelConfig(
+        id="hydrogen", name="Gemini 4 Hydrogen", provider="google",
+        model_id="gemini-4-hydrogen", family="google-hydrogen",
+    )
+    assert vis_case.model_family(staff) == "custom-staff"
+    vis_case.start_case(
+        store, charter("quick-staff-001"),
+        staff_family=vis_case.model_family(staff),
+        by="Recommender", role="human", family="human", now=T0,
+    )
+    out = run(vis_case.draft_stage(
+        store, "quick-staff-001", "red_team", [staff, neon, hydrogen], "red_team", fake_ask, now=T0,
+    ))
+    assert "staff: refused — the staff's family does not count as red team" in out
+    assert "neon: stored" in out
+    assert "hydrogen: stored" in out
+    record = store.load("quick-staff-001")
+    assert [r.scorer_id for r in record.case.red_team] == ["neon", "hydrogen"]
+    assert [r.family for r in record.case.red_team] == ["google-neon", "google-hydrogen"]

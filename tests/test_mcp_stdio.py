@@ -238,12 +238,17 @@ async def test_stdio_discovery_models_and_fail_closed_ask(mcp_session, mcp_ok, m
     assert expected <= tool_names
 
     models_text = await mcp_ok("list-models", {})
-    assert "`neon`" in models_text and "`hydrogen`" in models_text
+    assert "`staff`" in models_text and "`neon`" in models_text and "`hydrogen`" in models_text
+    assert "family custom-staff" in models_text
 
-    # API keys are stripped in offline stdio fixture -> ask-all must fail closed cleanly
+    # API keys and custom endpoint vars are stripped in offline stdio fixture -> ask-all fails closed cleanly
     ask_text, refused = await mcp_call("ask-all", {"question": "ping", "only": ["neon"]})
     assert not refused
     assert "ERROR" in ask_text and "GEMINI_API_KEY" in ask_text
+
+    staff_text, staff_refused = await mcp_call("ask-all", {"question": "ping", "only": ["staff"]})
+    assert not staff_refused
+    assert "ERROR" in staff_text and "VIS_STAFF_" in staff_text
 
 
 @pytest.mark.asyncio

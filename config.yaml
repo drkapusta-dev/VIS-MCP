@@ -1,13 +1,23 @@
-# VIS-MCP config. Keys come from environment only (${ENV_VAR}); fails closed if missing.
+# VIS-MCP config. Endpoints and keys come from environment only (${ENV_VAR}); fails closed if missing.
 api_keys:
+  openai_compat: ${VIS_STAFF_API_KEY}
   google: ${GEMINI_API_KEY}
 
-# Model slugs are EXTERNAL catalog facts — confirmed against the live Google Gemini API
+# `staff` is a dedicated OpenAI-compatible staff voice configured entirely via environment
+# variables (VIS_STAFF_BASE_URL, VIS_STAFF_API_KEY, VIS_STAFF_MODEL_ID) with a concrete family
+# distinct from red-team models.
+# Google model slugs are EXTERNAL catalog facts — confirmed against the live Google Gemini API
 # (GET /v1beta/openai/models) on 2026-12-06.
-# Both slots are Google Gemini 4 models; distinct family labels let Quick VIS run
-# hydrogen as a challenger to neon while keeping their exact model slugs in the log.
-# Standard VIS still requires >= 2 independent families and fails closed with one red-team model.
 models:
+  - id: staff
+    name: Custom Staff Model
+    provider: openai_compat
+    base_url: ${VIS_STAFF_BASE_URL}
+    api_key: ${VIS_STAFF_API_KEY}
+    model_id: ${VIS_STAFF_MODEL_ID}
+    family: custom-staff
+    temperature: 0.3
+    timeout: 180
   - id: neon
     name: Gemini 4 Neon
     provider: google
@@ -28,5 +38,5 @@ defaults:
   max_tokens: 4096
   # VIS drafts (structured JSON, some models reason first) get this many tokens.
   draft_max_tokens: 16000
-  staff_model: neon
-  red_team: [hydrogen]
+  staff_model: staff
+  red_team: [neon, hydrogen]

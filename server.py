@@ -43,9 +43,9 @@ def _interpolate(obj: Any) -> Any:
     if isinstance(obj, str) and obj.startswith("${") and obj.endswith("}"):
         env = obj[2:-1]
         val = os.getenv(env)
-        if val is None:
-            raise RuntimeError(f"Missing required env var: {env}")
-        return val
+        if val is None or not val.strip():
+            raise RuntimeError(f"Missing or empty required env var: {env}")
+        return val.strip()
     if isinstance(obj, dict):
         return {k: _interpolate(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -67,7 +67,31 @@ MODELS: List[ModelConfig] = [ModelConfig.model_validate(m) for m in CONFIG["mode
 
 def _key(provider: str) -> str:
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")).get("api_keys", {})
-    return _interpolate(raw.get(provider, ""))  # raises if env missing
+    val = _interpolate(raw.get(provider, ""))  # raises if env missing or empty
+    if not isinstance(val, str) or not val.strip():
+        raise RuntimeError(f"Missing or empty api_key for provider: {provider}")
+    return val.strip()
+
+
+def _openai_compat_url(raw_url: Optional[str]) -> str:
+    if raw_url is None:
+        raise RuntimeError("Missing base_url for openai_compat provider")
+    url = _interpolate(raw_url)
+    if not isinstance(url, str) or not url.strip():
+        raise RuntimeError("Missing or empty base_url for openai_compat provider")
+    url = url.strip().rstrip("/")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise RuntimeError(f"Invalid base_url for openai_compat provider (expected http:// or https://): {url!r}")
+    if not url.endswith("/chat/completions"):
+        url = f"{url}/chat/completions"
+    return url
+
+
+def _model_slug(m: ModelConfig) -> str:
+    slug = _interpolate(m.model_id)
+    if not isinstance(slug, str) or not slug.strip():
+        raise RuntimeError(f"Missing or empty model_id for model {m.id!r}")
+    return slug.strip()
 
 
 _OPENAI_COMPAT_URLS = {
@@ -91,10 +115,19 @@ class AdvisoryClient:
         messages = ([{"role": "system", "content": system}] if system else []) + [
             {"role": "user", "content": user}
         ]
-        if m.provider in _OPENAI_COMPAT_URLS:
-            url = _OPENAI_COMPAT_URLS[m.provider]
-            headers = {"Authorization": f"Bearer {_key(m.provider)}", "Content-Type": "application/json"}
-            payload: Dict[str, Any] = {"model": m.model_id, "messages": messages, "max_tokens": m.max_tokens}
+        model_slug = _model_slug(m)
+        if m.provider in _OPENAI_COMPAT_URLS or m.provider == "openai_compat":
+            if m.provider == "openai_compat":
+                url = _openai_compat_url(m.base_url)
+                api_key = _interpolate(m.api_key) if m.api_key is not None else _key("openai_compat")
+                if not isinstance(api_key, str) or not api_key.strip():
+                    raise RuntimeError(f"Missing or empty api_key for model {m.id!r}")
+                api_key = api_key.strip()
+            else:
+                url = _OPENAI_COMPAT_URLS[m.provider]
+                api_key = _key(m.provider)
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+            payload: Dict[str, Any] = {"model": model_slug, "messages": messages, "max_tokens": m.max_tokens}
             if m.temperature is not None:
                 payload["temperature"] = m.temperature
             resp = await self.http.post(url, headers=headers, json=payload, timeout=float(m.timeout))
@@ -106,7 +139,7 @@ class AdvisoryClient:
                 "Content-Type": "application/json",
                 "anthropic-version": "2023-06-01",
             }
-            payload = {"model": m.model_id, "messages": [{"role": "user", "content": user}], "max_tokens": m.max_tokens}
+            payload = {"model": model_slug, "messages": [{"role": "user", "content": user}], "max_tokens": m.max_tokens}
             if system:
                 payload["system"] = system
             if m.temperature is not None:

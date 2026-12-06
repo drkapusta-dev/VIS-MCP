@@ -43,7 +43,7 @@ Gate (GO / LEARN / STOP) → Decision Brief + DecisionReceipt → After action �
 | MCP tool `vis-lesson` — propose, owner-only accept / reject / withdraw, list; the accepted lessons pack (JSONL, versioned, content-hashed) that `vis-start` loads | built, tested, no model call |
 | Standard and Red Team modes over MCP (evidence register, blinded matrices) | **not yet** (core exists) |
 | Amending a threshold | **by design outside code** — a `threshold_proposal` is stored for the owner's amendment and never applied by code |
-| A dedicated staff-voice provider | **not yet** — the staff is the configured `defaults.staff_model`, marked as such |
+| A dedicated staff-voice provider | built, tested (`openai_compat` provider with env-only `base_url`, `api_key`, `model_id` and concrete `family`) |
 | Emitting the receipt to an evidence backend | dormant seam (`emit_to_sink` is a no-op) |
 
 `ask-all synthesize=true` lets one model merge the answers. That is a convenience for reading red-team
@@ -129,6 +129,10 @@ uv run --no-project --with pytest --with pytest-asyncio --with "mcp>=1.27,<2" --
 - **Live provider tests (`tests/test_99_live.py`):** deselected by default (`addopts = "-m 'not live'"`); opt in
   explicitly with `-m live` when provider API keys are set.
 
-## Secrets
-API keys come from environment variables only. Never commit keys; `config.yaml` uses `${ENV_VAR}`
-interpolation and fails closed if a variable is missing.
+## Secrets and custom endpoints
+Endpoints, model slugs and API keys come from environment variables only. Never commit keys or internal addresses;
+`config.yaml` uses `${ENV_VAR}` interpolation and fails closed if a variable is missing or empty.
+- **Custom OpenAI-compatible staff voice (`provider: openai_compat`):** set `VIS_STAFF_BASE_URL` (e.g.
+  `http://127.0.0.1:8000/v1`, normalized to `/chat/completions`), `VIS_STAFF_API_KEY`, and `VIS_STAFF_MODEL_ID`.
+  A local endpoint without authentication should still pass a non-empty placeholder (e.g. `VIS_STAFF_API_KEY=local`)
+  rather than bypassing fail-closed checks.
