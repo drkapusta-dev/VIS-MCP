@@ -800,9 +800,48 @@ def accept_lesson(lesson: Lesson, by: str, at: datetime, decision_owner: str) ->
     return Lesson(**data)
 
 
+def reject_lesson(lesson: Lesson, by: str, at: datetime, decision_owner: str, reason: str) -> Lesson:
+    """Only the decision owner of the lesson's battle rejects a PROPOSED lesson.
+    Rejection closes the proposal without adding it to the pack or deleting the audit trail."""
+    if by != decision_owner:
+        raise ValueError("only the decision owner rejects a lesson; VIS proposes")
+    if lesson.status != "PROPOSED":
+        raise ValueError(f"lesson {lesson.id} is already {lesson.status}")
+    cleaned = reason.strip()
+    if not cleaned:
+        raise ValueError("rejecting a lesson requires a non-empty reason")
+    data = lesson.model_dump()
+    data.update(status="REJECTED", rejected_by=by, rejected_at=at, rejected_reason=cleaned)
+    return Lesson(**data)
+
+
+def withdraw_lesson(lesson: Lesson, by: str, at: datetime, decision_owner: str, reason: str) -> Lesson:
+    """Only the decision owner of the lesson's battle withdraws an ACCEPTED lesson.
+    Withdrawal removes it from a new versioned pack without deleting the audit trail;
+    it never changes a bar, a gate or a threshold."""
+    if by != decision_owner:
+        raise ValueError("only the decision owner withdraws a lesson; VIS assesses")
+    if lesson.status != "ACCEPTED":
+        raise ValueError(f"lesson {lesson.id} is {lesson.status}, not ACCEPTED")
+    cleaned = reason.strip()
+    if not cleaned:
+        raise ValueError("withdrawing a lesson requires a non-empty reason")
+    data = lesson.model_dump()
+    data.update(status="WITHDRAWN", withdrawn_by=by, withdrawn_at=at, withdrawn_reason=cleaned)
+    return Lesson(**data)
+
+
 def add_to_pack(pack: LessonsPack, lessons: Sequence[Lesson]) -> LessonsPack:
     """A new pack version; only accepted lessons get in (the schema refuses the rest)."""
     return LessonsPack(version=pack.version + 1, lessons=list(pack.lessons) + list(lessons))
+
+
+def remove_from_pack(pack: LessonsPack, lesson_id: str) -> LessonsPack:
+    """A new pack version with one accepted lesson removed; the version still increments."""
+    remaining = [l for l in pack.lessons if l.id != lesson_id]
+    if len(remaining) == len(pack.lessons):
+        raise ValueError(f"lesson {lesson_id!r} is not in the lessons pack")
+    return LessonsPack(version=pack.version + 1, lessons=remaining)
 
 
 def lessons_for(pack: LessonsPack, tags: Sequence[str]) -> List[Lesson]:

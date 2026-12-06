@@ -566,19 +566,42 @@ class Lesson(Strict):
     text: str = Field(min_length=1)
     proposed_by: str = Field(min_length=1)
     proposed_at: datetime
-    status: Literal["PROPOSED", "ACCEPTED"] = "PROPOSED"
+    status: Literal["PROPOSED", "ACCEPTED", "REJECTED", "WITHDRAWN"] = "PROPOSED"
     accepted_by: Optional[str] = None
     accepted_at: Optional[datetime] = None
+    rejected_by: Optional[str] = None
+    rejected_at: Optional[datetime] = None
+    rejected_reason: Optional[str] = None
+    withdrawn_by: Optional[str] = None
+    withdrawn_at: Optional[datetime] = None
+    withdrawn_reason: Optional[str] = None
 
     @field_validator("text")
     @classmethod
     def _wording(cls, v: str) -> str:
         return _no_forbidden_wording(v)
 
+    @field_validator("rejected_reason", "withdrawn_reason")
+    @classmethod
+    def _reason_wording(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _no_forbidden_wording(v)
+
     @model_validator(mode="after")
-    def _acceptance(self) -> "Lesson":
+    def _status_fields(self) -> "Lesson":
         if self.status == "ACCEPTED" and not (self.accepted_by and self.accepted_at):
             raise ValueError("an accepted lesson names who accepted it and when")
+        if self.status == "REJECTED" and not (
+            self.rejected_by and self.rejected_at and (self.rejected_reason or "").strip()
+        ):
+            raise ValueError("a rejected lesson names who rejected it, when, and why")
+        if self.status == "WITHDRAWN" and not (
+            self.accepted_by and self.accepted_at
+            and self.withdrawn_by and self.withdrawn_at
+            and (self.withdrawn_reason or "").strip()
+        ):
+            raise ValueError("a withdrawn lesson preserves acceptance and names who withdrew it, when, and why")
         return self
 
 

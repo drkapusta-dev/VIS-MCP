@@ -306,15 +306,20 @@ VIS_TOOLS = [
         description="Lessons (stage 10). action 'propose': add a PROPOSED lesson against a case that has an "
                     "after-action (code fills the receipt hash; `applies_to` defaults to the case's tags). "
                     "action 'accept': only the decision owner of the lesson's case; only then does it enter the "
-                    "versioned, content-hashed lessons pack that the next vis-start loads. action 'list': the pack "
-                    "and the proposals waiting. A lesson never moves a threshold: a 'threshold_proposal' is stored "
-                    "for the owner's amendment and is never applied by code.",
+                    "versioned, content-hashed lessons pack that the next vis-start loads. action 'reject': only "
+                    "the decision owner; closes a PROPOSED lesson with a reason without adding it to the pack. "
+                    "action 'withdraw': only the decision owner; removes an ACCEPTED lesson in a new versioned, "
+                    "content-hashed pack while preserving the audit trail. action 'list': the pack, waiting "
+                    "proposals, and rejected/withdrawn history. A lesson never moves a threshold: a "
+                    "'threshold_proposal' is stored for the owner's amendment and is never applied by code.",
         inputSchema={"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["propose", "accept", "list"]},
+            "action": {"type": "string", "enum": ["propose", "accept", "reject", "withdraw", "list"]},
             "case_id": {"type": "string", "description": "propose: the case the lesson comes from."},
-            "lesson_id": {"type": "string", "description": "accept: the lesson to accept. propose: optional own id "
-                                                           "(default L1, L2, …)."},
-            "by": {"type": "string", "description": "propose: who proposes. accept: the decision owner."},
+            "lesson_id": {"type": "string", "description": "accept / reject / withdraw: the lesson id. propose: "
+                                                           "optional own id (default L1, L2, …)."},
+            "by": {"type": "string", "description": "propose: who proposes. accept / reject / withdraw: the decision owner."},
+            "reason": {"type": "string", "description": "reject / withdraw: why the decision owner is rejecting or "
+                                                        "withdrawing the lesson."},
             "stage": {"type": "string", "enum": list(get_args(Stage)),
                       "description": "propose: the pipeline stage the lesson speaks to."},
             "kind": {"type": "string", "enum": ["check", "warning", "threshold_proposal"],
@@ -405,9 +410,17 @@ async def vis_call(name: str, args: Dict[str, Any]) -> str:
             lesson, pack = vis_case.accept_proposed_lesson(STORE, args["lesson_id"], by=args["by"])
             return (f"Lesson {lesson.id} accepted by {lesson.accepted_by}; the pack is now version {pack.version}. "
                     "The next vis-start loads it.\n\n" + vis_case.lessons_overview(STORE))
+        if action == "reject":
+            lesson = vis_case.reject_proposed_lesson(STORE, args["lesson_id"], by=args["by"], reason=args["reason"])
+            return (f"Lesson {lesson.id} rejected by {lesson.rejected_by} (not added to the pack; audit trail kept).\n\n"
+                    + vis_case.lessons_overview(STORE))
+        if action == "withdraw":
+            lesson, pack = vis_case.withdraw_accepted_lesson(STORE, args["lesson_id"], by=args["by"], reason=args["reason"])
+            return (f"Lesson {lesson.id} withdrawn by {lesson.withdrawn_by}; the pack is now version {pack.version}. "
+                    "The next vis-start will not load it.\n\n" + vis_case.lessons_overview(STORE))
         if action == "list":
             return vis_case.lessons_overview(STORE)
-        raise ValueError("action is one of propose, accept, list")
+        raise ValueError("action is one of propose, accept, reject, withdraw, list")
     raise ValueError(f"unknown tool {name}")
 
 

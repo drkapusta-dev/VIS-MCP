@@ -152,6 +152,13 @@ class CaseStore:
     def save_proposed_lessons(self, lessons: Sequence[Lesson]) -> None:
         self._write(self.root / PROPOSED_FILE, "".join(l.model_dump_json() + "\n" for l in lessons))
 
+    def latest_lesson_records(self) -> Dict[str, Lesson]:
+        """Latest state per lesson id from the append-only lessons_proposed.jsonl log, preserving first-seen order."""
+        latest: Dict[str, Lesson] = {}
+        for lesson in self.proposed_lessons():
+            latest[lesson.id] = lesson
+        return latest
+
     def case_by_receipt(self, receipt_hash: str) -> Optional[CaseRecord]:
         """The case whose receipt carries this hash (an unreadable case file is skipped)."""
         for case_id in self.list():
@@ -602,13 +609,13 @@ def accept_proposed_lesson(store: CaseStore, lesson_id: str, by: str,
                            now: Optional[datetime] = None) -> Tuple[Lesson, LessonsPack]:
     """The decision owner of the lesson's battle accepts it; only then does it enter the pack (a new version)."""
     now = now or now_utc()
-    proposed = {l.id: l for l in store.proposed_lessons()}
-    if lesson_id not in proposed:
+    latest = store.latest_lesson_records()
+    if lesson_id not in latest:
         raise ValueError(f"no proposed lesson {lesson_id!r}; see vis-lesson list")
     pack = store.lessons_pack()
     if any(l.id == lesson_id for l in pack.lessons):
         raise ValueError(f"lesson {lesson_id!r} is already accepted")
-    lesson = proposed[lesson_id]
+    lesson = latest[lesson_id]
     source = store.case_by_receipt(lesson.source_receipt_hash)
     if source is None:
         raise ValueError(f"the case that lesson {lesson_id!r} cites is not in this case folder")
@@ -616,6 +623,53 @@ def accept_proposed_lesson(store: CaseStore, lesson_id: str, by: str,
     new_pack = core.add_to_pack(pack, [accepted])
     store.save_lessons_pack(new_pack)
     return accepted, new_pack
+
+
+def reject_proposed_lesson(store: CaseStore, lesson_id: str, by: str, reason: str,
+                           now: Optional[datetime] = None) -> Lesson:
+    """The decision owner of the lesson's battle rejects a PROPOSED lesson.
+    The rejection is appended to the audit trail; the lessons pack is not changed."""
+    now = now or now_utc()
+    latest = store.latest_lesson_records()
+    if lesson_id not in latest:
+        raise ValueError(f"no proposed lesson {lesson_id!r}; see vis-lesson list")
+    pack = store.lessons_pack()
+    if any(l.id == lesson_id for l in pack.lessons):
+        raise ValueError(f"lesson {lesson_id!r} is already accepted; use withdraw to remove it from the pack")
+    lesson = latest[lesson_id]
+    source = store.case_by_receipt(lesson.source_receipt_hash)
+    if source is None:
+        raise ValueError(f"the case that lesson {lesson_id!r} cites is not in this case folder")
+    rejected = core.reject_lesson(
+        lesson, by, now, decision_owner=source.case.charter.roles.decision_owner, reason=reason,
+    )
+    store.save_proposed_lessons(list(store.proposed_lessons()) + [rejected])
+    return rejected
+
+
+def withdraw_accepted_lesson(store: CaseStore, lesson_id: str, by: str, reason: str,
+                             now: Optional[datetime] = None) -> Tuple[Lesson, LessonsPack]:
+    """The decision owner of the lesson's battle withdraws an ACCEPTED lesson.
+    Writes a new versioned, content-hashed pack without the lesson and appends the WITHDRAWN record
+    to the audit trail without deleting earlier history."""
+    now = now or now_utc()
+    pack = store.lessons_pack()
+    accepted = next((l for l in pack.lessons if l.id == lesson_id), None)
+    if accepted is None:
+        latest = store.latest_lesson_records()
+        if lesson_id in latest:
+            raise ValueError(f"lesson {lesson_id!r} is {latest[lesson_id].status}, not ACCEPTED in the pack")
+        raise ValueError(f"no accepted lesson {lesson_id!r} in the pack; see vis-lesson list")
+    source = store.case_by_receipt(accepted.source_receipt_hash)
+    if source is None:
+        raise ValueError(f"the case that lesson {lesson_id!r} cites is not in this case folder")
+    withdrawn = core.withdraw_lesson(
+        accepted, by, now, decision_owner=source.case.charter.roles.decision_owner, reason=reason,
+    )
+    new_pack = core.remove_from_pack(pack, lesson_id)
+    store.save_lessons_pack(new_pack)
+    store.save_proposed_lessons(list(store.proposed_lessons()) + [withdrawn])
+    return withdrawn, new_pack
 
 
 # =============================================================================
@@ -646,19 +700,25 @@ def aar_status(record: CaseRecord, today: Optional[date] = None) -> Optional[str
 
 
 def lessons_of(store: CaseStore, record: CaseRecord) -> List[Tuple[Lesson, str]]:
-    """The lessons proposed against this case's receipt, each with its status (ACCEPTED means it is in the pack)."""
+    """The lessons proposed against this case's receipt, each with its current status
+    (ACCEPTED means it is currently in the verified pack; otherwise its latest recorded status)."""
     if record.receipt is None:
         return []
+    latest = [l for l in store.latest_lesson_records().values()
+              if l.source_receipt_hash == record.receipt.receipt_hash]
     try:
-        accepted = {l.id for l in store.lessons_pack().lessons}
-        label = lambda l: "ACCEPTED" if l.id in accepted else "PROPOSED"
+        accepted = {l.id: l for l in store.lessons_pack().lessons}
     except ValueError:
-        label = lambda l: "status unknown (the pack file does not verify)"
-    return [(l, label(l)) for l in store.proposed_lessons() if l.source_receipt_hash == record.receipt.receipt_hash]
+        return [(l, "status unknown (the pack file does not verify)") for l in latest]
+    return [(accepted[l.id], "ACCEPTED") if l.id in accepted else (l, l.status) for l in latest]
 
 
 def _lesson_line(lesson: Lesson, status: str) -> str:
     line = f"- {lesson.id} [{status} · {lesson.kind} · {lesson.stage} · applies to {', '.join(lesson.applies_to)}] {lesson.text}"
+    if status == "REJECTED" and lesson.rejected_reason:
+        line += f" — rejected by {lesson.rejected_by}: {lesson.rejected_reason}"
+    elif status == "WITHDRAWN" and lesson.withdrawn_reason:
+        line += f" — withdrawn by {lesson.withdrawn_by}: {lesson.withdrawn_reason}"
     if lesson.kind == "threshold_proposal":
         line += " — a proposal for the owner's amendment; code never applies it"
     return line
@@ -778,15 +838,24 @@ def list_cases(store: CaseStore, today: Optional[date] = None) -> str:
 
 
 def lessons_overview(store: CaseStore) -> str:
-    """The pack (version, hash, accepted lessons) and the proposals still waiting."""
+    """The pack (version, hash, accepted lessons), proposals still waiting, and closed (rejected/withdrawn) lessons."""
     pack = store.lessons_pack()
     accepted_ids = {l.id for l in pack.lessons}
-    waiting = [l for l in store.proposed_lessons() if l.id not in accepted_ids]
+    latest = list(store.latest_lesson_records().values())
+    waiting = [l for l in latest if l.id not in accepted_ids and l.status == "PROPOSED"]
+    rejected = [l for l in latest if l.id not in accepted_ids and l.status == "REJECTED"]
+    withdrawn = [l for l in latest if l.id not in accepted_ids and l.status == "WITHDRAWN"]
     lines = [f"**Lessons pack:** version {pack.version} · {len(pack.lessons)} accepted lesson(s)"
-             + (f" · hash `{core.content_hash(pack)}`" if pack.lessons else "")]
+             + (f" · hash `{core.content_hash(pack)}`" if (pack.lessons or pack.version > 0) else "")]
     lines += [_lesson_line(l, "ACCEPTED") for l in pack.lessons]
     lines.append(f"**Proposed, waiting for the decision owner:** {len(waiting)}")
     lines += [_lesson_line(l, "PROPOSED") for l in waiting]
+    if rejected:
+        lines.append(f"**Rejected:** {len(rejected)}")
+        lines += [_lesson_line(l, "REJECTED") for l in rejected]
+    if withdrawn:
+        lines.append(f"**Withdrawn:** {len(withdrawn)}")
+        lines += [_lesson_line(l, "WITHDRAWN") for l in withdrawn]
     return "\n".join(lines)
 
 

@@ -40,9 +40,9 @@ Gate (GO / LEARN / STOP) → Decision Brief + DecisionReceipt → After action �
 | `vis_core.py` — Occam order, blinding, ACH scoring and its four diagnostics, gates, reversibility bar, brief, receipt hash, lessons pack | built, tested, no model calls |
 | `vis_case.py` + MCP tools `vis-start`, `vis-step`, `vis-gate`, `vis-decide`, `vis-brief`, `vis-show` — **Quick VIS** over a private case file | built, tested (models faked in tests) |
 | MCP tool `vis-aar` — the decision owner records the outcome of a briefed decision (planned · happened · learned · next step · outcome against the forecast · failed stage); forecast accuracy (Brier) in `vis_core.py` | built, tested, no model call |
-| MCP tool `vis-lesson` — propose, owner-only accept, list; the accepted lessons pack (JSONL, versioned, content-hashed) that `vis-start` loads | built, tested, no model call |
+| MCP tool `vis-lesson` — propose, owner-only accept / reject / withdraw, list; the accepted lessons pack (JSONL, versioned, content-hashed) that `vis-start` loads | built, tested, no model call |
 | Standard and Red Team modes over MCP (evidence register, blinded matrices) | **not yet** (core exists) |
-| Rejecting or withdrawing a proposed lesson; amending a threshold | **not yet** — a proposal stays PROPOSED; amendments are the owner's, outside the code |
+| Amending a threshold | **by design outside code** — a `threshold_proposal` is stored for the owner's amendment and never applied by code |
 | A dedicated staff-voice provider | **not yet** — the staff is the configured `defaults.staff_model`, marked as such |
 | Emitting the receipt to an evidence backend | dormant seam (`emit_to_sink` is a no-op) |
 
@@ -109,17 +109,25 @@ the same folder.
 - **Post-mortem:** the owner picks the failed stage from a closed list: `frame`, `hypotheses`, `evidence`,
   `estimate`, `red_team`, `gate`, `none`.
 - **Lessons:** `vis-lesson propose` adds a PROPOSED lesson against a reviewed case (id, source receipt hash filled by
-  code, pipeline stage, the tags it applies to, and a check, a warning or a threshold proposal). `accept` is the
-  decision owner's only; only then does the lesson enter the pack, as a new version. The next `vis-start` loads the
-  lessons whose tags match, records the pack hash and the lesson ids in the case and its receipt, and shows them.
-  A pack file that does not match its recorded hash is refused, never half-loaded.
+  code, pipeline stage, the tags it applies to, and a check, a warning or a threshold proposal). `accept`, `reject`
+  and `withdraw` are the decision owner's only: `accept` enters the lesson into the pack as a new version; `reject`
+  closes a `PROPOSED` lesson with a reason without touching the pack; `withdraw` removes an `ACCEPTED` lesson in a
+  new versioned, content-hashed pack (`lessons_pack.jsonl`) while preserving the full append-only audit trail in
+  `lessons_proposed.jsonl`. The next `vis-start` loads the lessons whose tags match, records the pack hash and the
+  lesson ids in the case and its receipt, and shows them. A pack file that does not match its recorded hash is
+  refused, never half-loaded.
 - **A lesson never moves a threshold.** A `threshold_proposal` is carried and shown as a proposal for the owner's
   amendment; no code reads a lesson when it gates.
 
 ## Tests
+Offline unit + MCP `stdio` subprocess tests (no network, leaves `.venv` and `~/.vis/cases` untouched via isolated `VIS_CASES_DIR`):
 ```
-uv run --no-project --with pytest --with "pydantic>=2.6" --with pyyaml --with "mcp>=1.27,<2" --with httpx python -m pytest -q
+uv run --no-project --with pytest --with pytest-asyncio --with "mcp>=1.27,<2" --with pydantic --with httpx --with instructor --with pyyaml --with tenacity --with rich python -m pytest tests/ -v -p no:cacheprovider
 ```
+- **MCP `stdio` fixtures (`tests/conftest.py`):** `session_task_context` runs `open_mcp_session` inside one dedicated
+  `asyncio.Task` so `anyio` cancel scopes enter and exit in the same task during `pytest-asyncio` fixture teardown.
+- **Live provider tests (`tests/test_99_live.py`):** deselected by default (`addopts = "-m 'not live'"`); opt in
+  explicitly with `-m live` when provider API keys are set.
 
 ## Secrets
 API keys come from environment variables only. Never commit keys; `config.yaml` uses `${ENV_VAR}`

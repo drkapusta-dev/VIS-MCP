@@ -441,3 +441,90 @@ async def test_stdio_role_guards_and_strict_schema_refusals(mcp_ok, mcp_call):
         "family": "test-staff",
     })
     assert bad_prose_refused and "does not validate" in bad_prose_txt.lower()
+
+
+@pytest.mark.asyncio
+async def test_stdio_lesson_reject_and_withdraw_lifecycle(tmp_path: Path, vis_config_path: Path):
+    """Isolated stdio session verifying vis-lesson reject (PROPOSED) and withdraw (ACCEPTED)."""
+    cases_dir = tmp_path / "lesson_rw_cases"
+    case_id = f"stdio-lrw-{uuid.uuid4().hex[:8]}"
+
+    async with open_mcp_session(cases_dir, vis_config_path) as session:
+        call, ok = make_callers(session)
+        await ok("vis-start", {
+            "charter": _charter(case_id, tags=["stdio"]),
+            "by": RECOMMENDER, "role": "human", "family": "human",
+        })
+        await _run_staff_stages(ok, case_id)
+        await ok("vis-gate", {"case_id": case_id})
+        await ok("vis-decide", {"case_id": case_id, "choice": "GO", "by": OWNER, "reason": "Clear headroom."})
+        await ok("vis-brief", {"case_id": case_id, "aar_date": _d(30)})
+        await ok("vis-aar", {
+            "case_id": case_id, "by": OWNER,
+            "planned": "12 cold conversions", "happened": "15 recorded",
+            "learned": "Cold split worked", "next_step": "Scale",
+            "outcome": "held", "failed_stage": "none",
+        })
+
+        # Propose L1 (to reject) and L2 (to accept, then withdraw)
+        await ok("vis-lesson", {
+            "action": "propose", "case_id": case_id, "by": RECOMMENDER,
+            "stage": "evidence", "kind": "warning", "text": "Drop-off note specific to one vendor.",
+        })
+        await ok("vis-lesson", {
+            "action": "propose", "case_id": case_id, "by": RECOMMENDER,
+            "stage": "evidence", "kind": "check", "text": "Separate cold inbound from alumni referrals.",
+        })
+
+        # Non-owner cannot reject
+        bad_rej, bad_rej_refused = await call("vis-lesson", {
+            "action": "reject", "lesson_id": "L1", "by": RECOMMENDER, "reason": "not owner",
+        })
+        assert bad_rej_refused and "decision owner" in bad_rej.lower()
+
+        # Owner rejects L1 without touching the pack
+        rej_txt = await ok("vis-lesson", {
+            "action": "reject", "lesson_id": "L1", "by": OWNER, "reason": "Too vendor-specific.",
+        })
+        assert f"Lesson L1 rejected by {OWNER}" in rej_txt
+        assert "**Rejected:** 1" in rej_txt
+        assert "**Proposed, waiting for the decision owner:** 1" in rej_txt
+        assert not (cases_dir / "lessons_pack.jsonl").exists()
+
+        # Owner accepts L2 -> pack v1 -> next case loads L2 (not L1)
+        acc_txt = await ok("vis-lesson", {"action": "accept", "lesson_id": "L2", "by": OWNER})
+        assert f"Lesson L2 accepted by {OWNER}; the pack is now version 1" in acc_txt
+
+        case_2 = f"stdio-lrw2-{uuid.uuid4().hex[:8]}"
+        start_2 = await ok("vis-start", {
+            "charter": _charter(case_2, tags=["stdio"]),
+            "by": RECOMMENDER, "role": "human", "family": "human",
+        })
+        assert "**lessons loaded:** L2" in start_2
+        assert "L1" not in start_2
+
+        # Non-owner cannot withdraw L2
+        bad_wd, bad_wd_refused = await call("vis-lesson", {
+            "action": "withdraw", "lesson_id": "L2", "by": RECOMMENDER, "reason": "not owner",
+        })
+        assert bad_wd_refused and "decision owner" in bad_wd.lower()
+
+        # Owner withdraws L2 -> pack v2 (empty, versioned, hashed) -> next case loads none
+        wd_txt = await ok("vis-lesson", {
+            "action": "withdraw", "lesson_id": "L2", "by": OWNER, "reason": "Replaced by automated CRM tagging.",
+        })
+        assert f"Lesson L2 withdrawn by {OWNER}; the pack is now version 2" in wd_txt
+        assert "**Withdrawn:** 1" in wd_txt
+
+        case_3 = f"stdio-lrw3-{uuid.uuid4().hex[:8]}"
+        start_3 = await ok("vis-start", {
+            "charter": _charter(case_3, tags=["stdio"]),
+            "by": RECOMMENDER, "role": "human", "family": "human",
+        })
+        assert "**lessons loaded:** none" in start_3
+
+        # Verify append-only audit trail preserved all records on disk
+        proposed_lines = (cases_dir / "lessons_proposed.jsonl").read_text(encoding="utf-8").splitlines()
+        assert len(proposed_lines) == 4  # L1 PROPOSED, L2 PROPOSED, L1 REJECTED, L2 WITHDRAWN
+        pack_header = json.loads((cases_dir / "lessons_pack.jsonl").read_text(encoding="utf-8").splitlines()[0])
+        assert pack_header["version"] == 2 and pack_header["lessons"] == 0

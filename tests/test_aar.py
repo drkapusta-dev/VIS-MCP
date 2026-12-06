@@ -433,6 +433,113 @@ def test_accepting_needs_the_case_the_lesson_cites(store):
     (store.root / "aar-001.json").unlink()
     with pytest.raises(ValueError, match="is not in this case folder"):
         vis_case.accept_proposed_lesson(store, "L1", by=OWNER, now=T0)
+    with pytest.raises(ValueError, match="is not in this case folder"):
+        vis_case.reject_proposed_lesson(store, "L1", by=OWNER, reason="not relevant", now=T0)
+
+
+def test_rejecting_a_proposed_lesson_closes_it_without_touching_the_pack(store):
+    reviewed(store)
+    propose(store, text="Check channel split.")
+    propose(store, text="Keep a deposit before launch.")
+    for who in ("Reviewer", "Recommender", "qwen"):
+        with pytest.raises(ValueError, match="only the decision owner rejects a lesson"):
+            vis_case.reject_proposed_lesson(store, "L1", by=who, reason="duplicate", now=T0)
+    with pytest.raises(ValueError, match="non-empty reason"):
+        vis_case.reject_proposed_lesson(store, "L1", by=OWNER, reason="   ", now=T0)
+    with pytest.raises(ValidationError):
+        vis_case.reject_proposed_lesson(store, "L1", by=OWNER, reason=f"{_FORBIDDEN_WORDING[0]} no", now=T0)
+
+    rejected = vis_case.reject_proposed_lesson(store, "L1", by=OWNER, reason="Too narrow for general use.", now=T0)
+    assert rejected.status == "REJECTED" and rejected.rejected_by == OWNER
+    assert rejected.rejected_reason == "Too narrow for general use."
+    assert not (store.root / "lessons_pack.jsonl").exists()               # pack never created or changed
+    # Audit trail preserved: original PROPOSED line + appended REJECTED line both remain on disk
+    history = [l for l in store.proposed_lessons() if l.id == "L1"]
+    assert [l.status for l in history] == ["PROPOSED", "REJECTED"]
+
+    with pytest.raises(ValueError, match="already REJECTED"):
+        vis_case.reject_proposed_lesson(store, "L1", by=OWNER, reason="again", now=T0)
+    with pytest.raises(ValueError, match="already REJECTED"):
+        vis_case.accept_proposed_lesson(store, "L1", by=OWNER, now=T0)
+    with pytest.raises(ValueError, match="REJECTED, not ACCEPTED"):
+        vis_case.withdraw_accepted_lesson(store, "L1", by=OWNER, reason="not accepted", now=T0)
+    with pytest.raises(ValueError, match="already used"):
+        propose(store, lesson_id="L1", text="Reuse attempt.")
+
+    record = store.load("aar-001")
+    todo = vis_case.next_steps(record, lessons=vis_case.lessons_of(store, record))
+    assert todo == ["lessons waiting for the decision owner's acceptance (vis-lesson accept): L2"]
+    overview = vis_case.lessons_overview(store)
+    assert "Proposed, waiting for the decision owner:** 1" in overview
+    assert "**Rejected:** 1" in overview
+    assert "L1 [REJECTED · check · evidence · applies to courses] Check channel split. — rejected by" in overview
+    shown = vis_case.show_case(store, "aar-001")
+    assert "L1 [REJECTED" in shown and "Too narrow for general use." in shown
+
+
+def test_withdrawing_an_accepted_lesson_bumps_pack_version_and_preserves_audit_trail(store):
+    bars = dict(core.BAR)
+    floor = core.FLOOR
+    reviewed(store)
+    propose(store, text="Count strangers, not alumni, as demand.")
+    propose(store, text="Consider raising the bar to 75 %.", kind="threshold_proposal", stage="gate")
+    vis_case.accept_proposed_lesson(store, "L1", by=OWNER, now=T0)
+    _, pack_v2 = vis_case.accept_proposed_lesson(store, "L2", by=OWNER, now=T0)
+    assert pack_v2.version == 2
+
+    prior = briefed(store, "aar-002", tags=("courses",))
+    assert prior.receipt.lessons_loaded == ["L1", "L2"]
+    assert prior.receipt.lessons_pack_hash == content_hash(pack_v2)
+
+    for who in ("Reviewer", "Recommender", "qwen"):
+        with pytest.raises(ValueError, match="only the decision owner withdraws a lesson"):
+            vis_case.withdraw_accepted_lesson(store, "L1", by=who, reason="stale", now=T0)
+    with pytest.raises(ValueError, match="non-empty reason"):
+        vis_case.withdraw_accepted_lesson(store, "L1", by=OWNER, reason="", now=T0)
+    with pytest.raises(ValidationError):
+        vis_case.withdraw_accepted_lesson(store, "L1", by=OWNER, reason=f"{_FORBIDDEN_WORDING[1]} stop", now=T0)
+    with pytest.raises(ValueError, match="use withdraw"):
+        vis_case.reject_proposed_lesson(store, "L1", by=OWNER, reason="wrong action", now=T0)
+
+    withdrawn, pack_v3 = vis_case.withdraw_accepted_lesson(
+        store, "L1", by=OWNER, reason="Superseded by new channel taxonomy.", now=T0,
+    )
+    assert withdrawn.status == "WITHDRAWN"
+    assert withdrawn.accepted_by == OWNER and withdrawn.withdrawn_by == OWNER
+    assert pack_v3.version == 3 and [l.id for l in pack_v3.lessons] == ["L2"]
+    assert store.lessons_pack() == pack_v3
+    header = json.loads((store.root / "lessons_pack.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert header == {"format": "vis.lessons_pack.v1", "version": 3, "lessons": 1, "hash": content_hash(pack_v3)}
+    # Append-only audit trail preserved
+    assert [l.status for l in store.proposed_lessons() if l.id == "L1"] == ["PROPOSED", "WITHDRAWN"]
+    # Prior receipt is untouched
+    reloaded_prior = store.load("aar-002")
+    assert reloaded_prior.receipt.lessons_loaded == ["L1", "L2"]
+    assert reloaded_prior.receipt.lessons_pack_hash == content_hash(pack_v2)
+
+    nxt = vis_case.start_case(store, charter("aar-003"), "qwen", "R", "human", "human", now=T0)
+    assert nxt.case.lessons_loaded == ["L2"]
+    assert nxt.case.lessons_pack_hash == content_hash(pack_v3)
+
+    # Withdrawing the last lesson leaves an empty, still versioned and content-hashed pack
+    _, pack_v4 = vis_case.withdraw_accepted_lesson(
+        store, "L2", by=OWNER, reason="No longer relevant.", now=T0,
+    )
+    assert pack_v4.version == 4 and pack_v4.lessons == []
+    assert store.lessons_pack() == pack_v4
+    nxt_empty = vis_case.start_case(store, charter("aar-004"), "qwen", "R", "human", "human", now=T0)
+    assert nxt_empty.case.lessons_loaded == [] and nxt_empty.case.lessons_pack_hash == content_hash(pack_v4)
+
+    with pytest.raises(ValueError, match="WITHDRAWN, not ACCEPTED"):
+        vis_case.withdraw_accepted_lesson(store, "L1", by=OWNER, reason="again", now=T0)
+    with pytest.raises(ValueError, match="already WITHDRAWN"):
+        vis_case.accept_proposed_lesson(store, "L1", by=OWNER, now=T0)
+
+    overview = vis_case.lessons_overview(store)
+    assert "version 4 · 0 accepted lesson(s)" in overview
+    assert f"`{content_hash(pack_v4)}`" in overview
+    assert "**Withdrawn:** 2" in overview
+    assert core.BAR == bars and core.FLOOR == floor                       # thresholds never moved
 
 
 # ----------------------------------------------------------------------------- reading cases
@@ -480,7 +587,8 @@ def test_the_tools_work_end_to_end_with_no_model_call(tmp_path, monkeypatch):
     assert tools["vis-aar"].inputSchema["properties"]["failed_stage"]["enum"] == [
         "frame", "hypotheses", "evidence", "estimate", "red_team", "gate", "none"]
     assert tools["vis-aar"].inputSchema["properties"]["outcome"]["enum"] == ["held", "did_not_hold", "not_observable"]
-    assert tools["vis-lesson"].inputSchema["properties"]["action"]["enum"] == ["propose", "accept", "list"]
+    assert tools["vis-lesson"].inputSchema["properties"]["action"]["enum"] == [
+        "propose", "accept", "reject", "withdraw", "list"]
 
     def call(name, **args):
         result = run(server.call_tool(name, args))
