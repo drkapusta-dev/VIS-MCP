@@ -1,4 +1,4 @@
-"""VIS-MCP case store and stage handlers (v1, step 2: Quick VIS over MCP).
+"""VIS-MCP case store and stage handlers (v1, step 2: Quick VIS over MCP; step 4a: after action and lessons).
 
 A case is one decision. It lives as one JSON file in a private local folder
 (``VIS_CASES_DIR``, default ``~/.vis/cases``) — never in this repository.
@@ -14,6 +14,12 @@ Two ways a stage gets filled:
 Either way the object passes the same schema, and the gate is pure code
 (``vis_core.run_gate``). Changing any stage clears the gate, decision, brief
 and receipt that rested on it.
+
+After a decision is briefed, the decision owner records its outcome (``after_action_case``): a new
+record in the case file that cites the receipt by hash and never edits the receipt, the brief or the
+decision. Once one exists the case's stages are closed, so the receipt it cites cannot change. Lessons
+are proposed against that receipt (``propose_lesson``) and enter the lessons pack only when the
+decision owner accepts them (``accept_proposed_lesson``). No model is called anywhere on that path.
 """
 from __future__ import annotations
 
@@ -55,7 +61,9 @@ STAGES = ("hypotheses", "hypotheses_add", "assumptions", "estimate", "red_team",
           "human_hand", "prose")
 DRAFTABLE = ("hypotheses", "hypotheses_add", "assumptions", "estimate", "red_team", "prose")
 _SAFE_ID = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
-_RESERVED = {"lessons_pack"}
+_RESERVED = {"lessons_pack", "lessons_proposed"}
+PACK_FILE = "lessons_pack.jsonl"            # accepted lessons only: versioned, content-hashed
+PROPOSED_FILE = "lessons_proposed.jsonl"    # every proposal, append-only; a lesson's status comes from the pack
 _FAMILY_ALIASES = {"x-ai": "xai", "moonshotai": "moonshot", "meta-llama": "meta", "mistralai": "mistral"}
 
 
@@ -123,10 +131,37 @@ class CaseStore:
                       if p.stem not in _RESERVED and not p.name.startswith("."))
 
     def lessons_pack(self) -> LessonsPack:
-        path = self.root / "lessons_pack.json"
+        """The accepted lessons. A pack file that does not match its recorded hash raises: fail closed."""
+        path = self.root / PACK_FILE
         if not path.exists():
             return LessonsPack()
-        return LessonsPack.model_validate_json(path.read_text(encoding="utf-8"))
+        return core.pack_from_jsonl(path.read_text(encoding="utf-8"))
+
+    def save_lessons_pack(self, pack: LessonsPack) -> Path:
+        path = self.root / PACK_FILE
+        self._write(path, core.pack_to_jsonl(pack))
+        return path
+
+    def proposed_lessons(self) -> List[Lesson]:
+        path = self.root / PROPOSED_FILE
+        if not path.exists():
+            return []
+        return [Lesson.model_validate_json(line)
+                for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def save_proposed_lessons(self, lessons: Sequence[Lesson]) -> None:
+        self._write(self.root / PROPOSED_FILE, "".join(l.model_dump_json() + "\n" for l in lessons))
+
+    def case_by_receipt(self, receipt_hash: str) -> Optional[CaseRecord]:
+        """The case whose receipt carries this hash (an unreadable case file is skipped)."""
+        for case_id in self.list():
+            try:
+                record = self.load(case_id)
+            except ValueError:
+                continue
+            if record.receipt is not None and record.receipt.receipt_hash == receipt_hash:
+                return record
+        return None
 
 
 # =============================================================================
@@ -171,6 +206,13 @@ def _items(payload: Any) -> Dict[str, Any]:
     return {"items": [payload]}
 
 
+def _closed(record: CaseRecord) -> None:
+    """An after-action cites the receipt by hash, so once one is recorded nothing it rests on may change."""
+    if record.after_actions:
+        raise ValueError("an after-action is recorded on this case, so its stages are closed: the receipt it "
+                         "cites must not change. Open a new case for a new decision.")
+
+
 def _invalidate(record: CaseRecord, stage: str) -> Dict[str, Any]:
     if stage == "prose":
         return {"brief": None, "receipt": None}
@@ -204,6 +246,7 @@ def submit_stage(store: CaseStore, case_id: str, stage: str, payload: Any, by: s
         raise ValueError(f"unknown stage {stage!r}; one of {', '.join(STAGES)}")
     now = now or now_utc()
     record = store.load(case_id)
+    _closed(record)
     case = record.case
     feedback: List[str] = []
     update: Dict[str, Any] = {}
@@ -321,7 +364,8 @@ def _context(record: CaseRecord, lessons: Sequence[Lesson]) -> str:
                      f"allowed {', '.join(g.allowed)}; warnings: {'; '.join(g.warnings) or 'none'}")
     if lessons:
         lines.append("Lessons from earlier decisions that apply:")
-        lines += [f"- [{l.stage}] {l.text}" for l in lessons]
+        lines += [f"- [{l.stage}] " + ("(a proposal to the decision owner; the bar is unchanged) "
+                                       if l.kind == "threshold_proposal" else "") + l.text for l in lessons]
     return "\n".join(lines)
 
 
@@ -416,6 +460,7 @@ async def draft_stage(store: CaseStore, case_id: str, stage: str, models: Sequen
     if not models:
         raise ValueError("no model to draft with")
     record = store.load(case_id)
+    _closed(record)
     if role == "red_team":
         refused = [m.id for m in models if model_family(m) == record.case.staff_family]
         models = [m for m in models if model_family(m) != record.case.staff_family]
@@ -445,6 +490,7 @@ async def draft_stage(store: CaseStore, case_id: str, stage: str, models: Sequen
 def gate_case(store: CaseStore, case_id: str, now: Optional[datetime] = None) -> CaseRecord:
     now = now or now_utc()
     record = store.load(case_id)
+    _closed(record)
     diagnostics, gate = core.run_gate(record.case)
     record = record.model_copy(update={
         "diagnostics": diagnostics, "gate": gate, "decision": None, "brief": None, "receipt": None,
@@ -459,6 +505,7 @@ def decide_case(store: CaseStore, case_id: str, choice: Recommendation, by: str,
                 now: Optional[datetime] = None) -> CaseRecord:
     now = now or now_utc()
     record = store.load(case_id)
+    _closed(record)
     if record.gate is None:
         raise ValueError("run the gate first")
     decision = core.decide(record.gate, record.case.charter, choice, by=by, at=now, reason=reason)
@@ -475,6 +522,7 @@ def brief_case(store: CaseStore, case_id: str, aar_date: date,
                now: Optional[datetime] = None) -> Tuple[CaseRecord, str, Path]:
     now = now or now_utc()
     record = store.load(case_id)
+    _closed(record)
     if record.gate is None:
         raise ValueError("run the gate first")
     if record.prose is None:
@@ -494,9 +542,130 @@ def brief_case(store: CaseStore, case_id: str, aar_date: date,
 
 
 # =============================================================================
+# After action (stage 9) and lessons (stage 10) — no model is called on this path
+# =============================================================================
+def after_action_case(store: CaseStore, case_id: str, by: str, fields: Dict[str, Any],
+                      now: Optional[datetime] = None) -> CaseRecord:
+    """Record the decision owner's outcome as a NEW record that cites the receipt. Allowed after the review
+    date (it is shown as late); refused without a brief and receipt, or when ``by`` is not the decision owner.
+    The receipt, the brief and the decision are not touched. Records only add: the latest stands."""
+    now = now or now_utc()
+    record = store.load(case_id)
+    if record.brief is None or record.receipt is None:
+        raise ValueError("no brief and receipt on this case yet; an after-action reviews a decision that has them")
+    aar = core.record_after_action(record.case.charter, record.receipt, record.brief, record.case.assumptions,
+                                   by=by, at=now, fields=fields)
+    late = core.days_late(record.brief.aar_date, now)
+    note = f"outcome {aar.forecast_outcome}; failed stage {aar.failed_stage}" + (f"; late by {late} day(s)" if late else "")
+    record = record.model_copy(update={
+        "after_actions": list(record.after_actions) + [aar],
+        "log": list(record.log) + [LogEntry(at=now, stage="after_action", by=by, role="human", family="human",
+                                            note=note)],
+    })
+    store.save(record)
+    return record
+
+
+def propose_lesson(store: CaseStore, case_id: str, by: str, stage: str, kind: str, text: str,
+                   applies_to: Optional[Sequence[str]] = None, lesson_id: Optional[str] = None,
+                   now: Optional[datetime] = None) -> Lesson:
+    """Propose a lesson (PROPOSED) against a case that has an after-action. Code fills the receipt hash from
+    the case; ``applies_to`` defaults to the case's tags. A proposal never enters the pack by itself."""
+    now = now or now_utc()
+    record = store.load(case_id)
+    if not record.after_actions or record.receipt is None:
+        raise ValueError("record the after-action first (vis-aar); a lesson comes from a reviewed decision")
+    tags = list(applies_to) if applies_to else list(record.case.charter.tags)
+    if not tags:
+        raise ValueError("this case has no tags: say when the lesson applies (applies_to), or '*' for every case")
+    proposals = store.proposed_lessons()
+    taken = {l.id for l in proposals} | {l.id for l in store.lessons_pack().lessons}
+    if lesson_id:
+        if lesson_id in taken:
+            raise ValueError(f"lesson id {lesson_id!r} is already used")
+        new_id = lesson_id
+    else:
+        n = len(taken) + 1
+        while f"L{n}" in taken:
+            n += 1
+        new_id = f"L{n}"
+    lesson = Lesson(id=new_id, source_receipt_hash=record.receipt.receipt_hash, stage=stage, applies_to=tags,
+                    kind=kind, text=text, proposed_by=by, proposed_at=now)
+    failures = core.check_lesson(lesson, record.receipt)
+    if failures:
+        raise ValueError("; ".join(failures))
+    store.save_proposed_lessons(proposals + [lesson])
+    return lesson
+
+
+def accept_proposed_lesson(store: CaseStore, lesson_id: str, by: str,
+                           now: Optional[datetime] = None) -> Tuple[Lesson, LessonsPack]:
+    """The decision owner of the lesson's battle accepts it; only then does it enter the pack (a new version)."""
+    now = now or now_utc()
+    proposed = {l.id: l for l in store.proposed_lessons()}
+    if lesson_id not in proposed:
+        raise ValueError(f"no proposed lesson {lesson_id!r}; see vis-lesson list")
+    pack = store.lessons_pack()
+    if any(l.id == lesson_id for l in pack.lessons):
+        raise ValueError(f"lesson {lesson_id!r} is already accepted")
+    lesson = proposed[lesson_id]
+    source = store.case_by_receipt(lesson.source_receipt_hash)
+    if source is None:
+        raise ValueError(f"the case that lesson {lesson_id!r} cites is not in this case folder")
+    accepted = core.accept_lesson(lesson, by, now, decision_owner=source.case.charter.roles.decision_owner)
+    new_pack = core.add_to_pack(pack, [accepted])
+    store.save_lessons_pack(new_pack)
+    return accepted, new_pack
+
+
+# =============================================================================
 # Reading a case
 # =============================================================================
-def next_steps(record: CaseRecord) -> List[str]:
+def _today(today: Optional[date]) -> date:
+    return today or now_utc().date()
+
+
+def _days(n: int) -> str:
+    return f"{n} day" + ("" if n == 1 else "s")
+
+
+def aar_status(record: CaseRecord, today: Optional[date] = None) -> Optional[str]:
+    """Where the after-action stands: None until there is a brief; then due / overdue, or recorded (late or not)."""
+    if record.brief is None or record.receipt is None:
+        return None
+    due = record.brief.aar_date
+    if record.after_actions:
+        last = record.after_actions[-1]
+        late = core.days_late(due, last.recorded_at)
+        return (f"recorded {last.recorded_at.date().isoformat()}"
+                + (f", late by {_days(late)} (review date {due.isoformat()})" if late
+                   else f" (review date {due.isoformat()})"))
+    delta = (due - _today(today)).days
+    when = f"overdue by {_days(-delta)}" if delta < 0 else ("due today" if delta == 0 else f"due in {_days(delta)}")
+    return f"review date {due.isoformat()} — {when}"
+
+
+def lessons_of(store: CaseStore, record: CaseRecord) -> List[Tuple[Lesson, str]]:
+    """The lessons proposed against this case's receipt, each with its status (ACCEPTED means it is in the pack)."""
+    if record.receipt is None:
+        return []
+    try:
+        accepted = {l.id for l in store.lessons_pack().lessons}
+        label = lambda l: "ACCEPTED" if l.id in accepted else "PROPOSED"
+    except ValueError:
+        label = lambda l: "status unknown (the pack file does not verify)"
+    return [(l, label(l)) for l in store.proposed_lessons() if l.source_receipt_hash == record.receipt.receipt_hash]
+
+
+def _lesson_line(lesson: Lesson, status: str) -> str:
+    line = f"- {lesson.id} [{status} · {lesson.kind} · {lesson.stage} · applies to {', '.join(lesson.applies_to)}] {lesson.text}"
+    if lesson.kind == "threshold_proposal":
+        line += " — a proposal for the owner's amendment; code never applies it"
+    return line
+
+
+def next_steps(record: CaseRecord, today: Optional[date] = None,
+               lessons: Sequence[Tuple[Lesson, str]] = ()) -> List[str]:
     case = record.case
     todo: List[str] = []
     if len(case.hypotheses) < core.HYPOTHESES_MIN:
@@ -513,10 +682,44 @@ def next_steps(record: CaseRecord) -> List[str]:
         todo.append("prose (for the brief)")
     if record.brief is None:
         todo.append("brief (with its after-action date)")
+    elif not record.after_actions:
+        todo.append(f"after-action (vis-aar, by the decision owner) — {aar_status(record, today)}")
+    else:
+        waiting = [l.id for l, status in lessons if status == "PROPOSED"]
+        if waiting:
+            todo.append(f"lessons waiting for the decision owner's acceptance (vis-lesson accept): {', '.join(waiting)}")
     return todo
 
 
-def summary(record: CaseRecord) -> str:
+def _aar_lines(record: CaseRecord, lessons: Sequence[Tuple[Lesson, str]]) -> List[str]:
+    last = record.after_actions[-1]
+    n = len(record.after_actions)
+    forecast = core.forecast_accuracy([(record.case.charter.case_id, record.brief.confidence, last.forecast_outcome)])
+    lines = [
+        f"**After action:** {aar_status(record)} · record {n} of {n}"
+        + (" — earlier records are kept" if n > 1 else "")
+        + f" · review held {last.held_on.isoformat()} · by {last.recorded_by}",
+        f"**Outcome against the forecast:** {last.forecast_outcome.replace('_', ' ')} · failed stage: "
+        f"{last.failed_stage.replace('_', ' ')}"
+        + (f" · assumption failures: {', '.join(last.assumption_failures)}" if last.assumption_failures else ""),
+        f"**Forecast accuracy** (from the stored confidence of {record.brief.confidence} %): {forecast.statement}",
+        f"- planned: {last.planned}", f"- happened: {last.happened}",
+        f"- learned: {last.learned}", f"- next step: {last.next_step}",
+    ]
+    if last.execution_friction:
+        lines.append(f"- execution friction: {last.execution_friction}")
+    if last.decision_velocity_days is not None:
+        lines.append(f"- decision velocity: {_days(last.decision_velocity_days)}")
+    if last.kpi_deltas:
+        lines.append("- KPI deltas: " + ", ".join(f"{k} {v:+g}" for k, v in last.kpi_deltas.items()))
+    if lessons:
+        lines.append("**Lessons from this case:**")
+        lines += [_lesson_line(l, status) for l, status in lessons]
+    return lines
+
+
+def summary(record: CaseRecord, today: Optional[date] = None,
+            lessons: Sequence[Tuple[Lesson, str]] = ()) -> str:
     case = record.case
     ch = case.charter
     lines = [
@@ -536,10 +739,61 @@ def summary(record: CaseRecord) -> str:
         lines.append(f"**Decision:** {d.choice} by {d.by}" + (" — override" if d.override else ""))
     if record.receipt is not None:
         lines.append(f"**Receipt:** `{record.receipt.receipt_hash}`")
-    todo = next_steps(record)
+    if record.after_actions:
+        lines += _aar_lines(record, lessons)
+    todo = next_steps(record, today, lessons)
     if todo:
         lines.append("**Next:** " + "; ".join(todo))
     lines.append("**Who answered:**")
     lines += [f"- {e.at.isoformat()} {e.stage}: {e.by} ({e.role}{', ' + e.model if e.model else ''})"
               + (f" — {e.note}" if e.note else "") for e in record.log[-12:]]
     return "\n".join(lines)
+
+
+def show_case(store: CaseStore, case_id: str, today: Optional[date] = None) -> str:
+    record = store.load(case_id)
+    return summary(record, today, lessons_of(store, record))
+
+
+def list_cases(store: CaseStore, today: Optional[date] = None) -> str:
+    """Every case with where its after-action stands, and the forecast record over the cases that have one."""
+    ids = store.list()
+    if not ids:
+        return "(no cases yet)"
+    lines: List[str] = []
+    scored: List[Tuple[str, int, Any]] = []
+    for case_id in ids:
+        try:
+            record = store.load(case_id)
+        except ValueError as exc:
+            lines.append(f"- {case_id} — unreadable: {_short(exc, 160)}")
+            continue
+        status = aar_status(record, today)
+        lines.append(f"- {case_id}" + (f" — after action: {status}" if status else ""))
+        if record.after_actions and record.brief is not None:
+            scored.append((case_id, record.brief.confidence, record.after_actions[-1].forecast_outcome))
+    if scored:
+        lines += ["", "Forecast accuracy: " + core.forecast_accuracy(scored).statement]
+    return "\n".join(lines)
+
+
+def lessons_overview(store: CaseStore) -> str:
+    """The pack (version, hash, accepted lessons) and the proposals still waiting."""
+    pack = store.lessons_pack()
+    accepted_ids = {l.id for l in pack.lessons}
+    waiting = [l for l in store.proposed_lessons() if l.id not in accepted_ids]
+    lines = [f"**Lessons pack:** version {pack.version} · {len(pack.lessons)} accepted lesson(s)"
+             + (f" · hash `{core.content_hash(pack)}`" if pack.lessons else "")]
+    lines += [_lesson_line(l, "ACCEPTED") for l in pack.lessons]
+    lines.append(f"**Proposed, waiting for the decision owner:** {len(waiting)}")
+    lines += [_lesson_line(l, "PROPOSED") for l in waiting]
+    return "\n".join(lines)
+
+
+def loaded_lessons_text(store: CaseStore, record: CaseRecord) -> str:
+    """What vis-start shows of the pack: the lessons that were loaded for this case, in stage order."""
+    if not record.case.lessons_loaded:
+        return ""
+    loaded = [l for l in core.lessons_for(store.lessons_pack(), record.case.charter.tags)
+              if l.id in record.case.lessons_loaded]
+    return "\n".join(["**Lessons loaded from the pack:**"] + [_lesson_line(l, "ACCEPTED") for l in loaded])

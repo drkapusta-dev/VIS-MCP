@@ -101,6 +101,10 @@ Bias = Literal[
     "confirmation", "availability", "overconfidence", "anchoring",
     "mirror_imaging", "sunk_cost", "status_quo",
 ]
+# The post-mortem's closed list: the decision owner picks which stage failed, or "none".
+FailedStage = Literal["frame", "hypotheses", "evidence", "estimate", "red_team", "gate", "none"]
+# The outcome against the forecast: did what the stored confidence was stated for hold?
+ForecastOutcome = Literal["held", "did_not_hold", "not_observable"]
 
 # Words a single probe variable may not contain: a probe tests ONE variable.
 # A guard against the obvious ("price and channel"), not a proof.
@@ -560,9 +564,16 @@ class Lesson(Strict):
     applies_to: List[str] = Field(min_length=1)       # domain tags; "*" = every battle
     kind: Literal["check", "warning", "threshold_proposal"]
     text: str = Field(min_length=1)
+    proposed_by: str = Field(min_length=1)
+    proposed_at: datetime
     status: Literal["PROPOSED", "ACCEPTED"] = "PROPOSED"
     accepted_by: Optional[str] = None
     accepted_at: Optional[datetime] = None
+
+    @field_validator("text")
+    @classmethod
+    def _wording(cls, v: str) -> str:
+        return _no_forbidden_wording(v)
 
     @model_validator(mode="after")
     def _acceptance(self) -> "Lesson":
@@ -586,19 +597,45 @@ class LessonsPack(Strict):
 
 
 class AfterAction(Strict):
+    """Stage 9: what the decision owner records about a decision after the fact.
+
+    It is a new record that cites the receipt by hash; it never edits the receipt, the brief
+    or the decision. Lessons are separate objects that cite the same receipt.
+    """
     receipt_hash: str = Field(min_length=64, max_length=64)
-    held_on: date
+    held_on: date                              # the day the review was held
+    recorded_by: str = Field(min_length=1)     # the decision owner
+    recorded_at: datetime                      # code's clock; lateness is computed from it, never typed in
     planned: str = Field(min_length=1)
     happened: str = Field(min_length=1)
     learned: str = Field(min_length=1)
     next_step: str = Field(min_length=1)
-    leader_held: bool                          # did the least-disproved hypothesis hold?
+    # What the stored confidence was stated for: the least-disproved hypothesis (Standard VIS) or the
+    # recommended option (Quick VIS). "not_observable" is honest when the outcome cannot be seen.
+    forecast_outcome: ForecastOutcome
+    failed_stage: FailedStage                  # the post-mortem: which stage failed, or "none"
     assumption_failures: List[str] = Field(default_factory=list)
     decision_velocity_days: Optional[int] = Field(default=None, ge=0)
     execution_friction: str = ""
     kpi_deltas: Dict[str, float] = Field(default_factory=dict)
-    failed_stage: Optional[Stage] = None
-    lessons: List[Lesson] = Field(default_factory=list)
+
+
+class ForecastPiece(Strict):
+    """One case's forecast set against its outcome, with every step of the Brier score shown."""
+    label: str
+    confidence: int                            # the stored confidence, percent
+    outcome: ForecastOutcome
+    probability: float                         # confidence / 100
+    observed: Optional[int] = None             # 1 held, 0 did not hold, None not observable
+    error: Optional[float] = None              # probability − observed
+    brier: Optional[float] = None              # error squared; 0 = perfect, 1 = worst
+
+
+class ForecastAccuracy(Strict):
+    pieces: List[ForecastPiece]
+    n_scored: int
+    mean_brier: Optional[float] = None         # only from two scored cases; never read as a calibration
+    statement: str
 
 
 # =============================================================================
@@ -641,3 +678,5 @@ class CaseRecord(Strict):
     prose: Optional[BriefProse] = None
     brief: Optional[DecisionBrief] = None
     receipt: Optional[DecisionReceipt] = None
+    # Overlay: added after the receipt, append-only; the latest stands, earlier ones are kept.
+    after_actions: List[AfterAction] = Field(default_factory=list)

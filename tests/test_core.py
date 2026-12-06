@@ -424,22 +424,29 @@ def test_after_action_and_the_lessons_pack():
     c = case()
     diag, gate = core.run_gate(c)
     brief = core.assemble_brief(c, diag, gate, prose(), aar_date=date(2027, 2, 15))
-    receipt = core.issue_receipt(c, diag, gate, brief, created_at=T0)
+    undecided = core.issue_receipt(c, diag, gate, brief, created_at=T0)
+    decision = core.decide(gate, c.charter, gate.recommendation, by=OWNER, at=T0, reason="agree")
+    receipt = core.issue_receipt(c, diag, gate, brief, created_at=T0, decision=decision)
 
     lesson = Lesson(id="L1", source_receipt_hash=receipt.receipt_hash, stage="evidence",
-                    applies_to=["courses"], kind="check", text="Count strangers, not alumni, as demand.")
+                    applies_to=["courses"], kind="check", text="Count strangers, not alumni, as demand.",
+                    proposed_by="Reviewer", proposed_at=T0)
     proposal = Lesson(id="L2", source_receipt_hash=receipt.receipt_hash, stage="gate",
-                      applies_to=["*"], kind="threshold_proposal", text="Raise the bar for courses to 75 %.")
-    aar = AfterAction(receipt_hash=receipt.receipt_hash, held_on=date(2027, 2, 15), planned="12 strangers",
-                      happened="7 strangers", learned="alumni inflate demand", next_step="widen the channel",
-                      leader_held=False, assumption_failures=["A1"], lessons=[lesson, proposal])
-    assert core.check_after_action(aar, receipt, c.assumptions) == []
+                      applies_to=["*"], kind="threshold_proposal", text="Raise the bar for courses to 75 %.",
+                      proposed_by="Reviewer", proposed_at=T0)
+    aar = AfterAction(receipt_hash=receipt.receipt_hash, held_on=date(2027, 2, 15), recorded_by=OWNER,
+                      recorded_at=T0, planned="12 strangers", happened="7 strangers",
+                      learned="alumni inflate demand", next_step="widen the channel",
+                      forecast_outcome="did_not_hold", failed_stage="evidence", assumption_failures=["A1"])
+    assert core.check_after_action(aar, receipt, c.assumptions, brief) == []
+    no_decision = aar.model_copy(update={"receipt_hash": undecided.receipt_hash})
+    assert any("no decision to review" in f for f in core.check_after_action(no_decision, undecided, c.assumptions))
     assert core.forecast_score(72, True) == 0.0784 and core.forecast_score(72, False) == 0.5184
 
     with pytest.raises(ValidationError):
         core.add_to_pack(LessonsPack(), [lesson])                    # PROPOSED lessons stay out
-    pack = core.add_to_pack(LessonsPack(), [core.accept_lesson(lesson, OWNER, T0),
-                                             core.accept_lesson(proposal, OWNER, T0)])
+    pack = core.add_to_pack(LessonsPack(), [core.accept_lesson(lesson, OWNER, T0, OWNER),
+                                             core.accept_lesson(proposal, OWNER, T0, OWNER)])
     assert pack.version == 1
     assert [l.id for l in core.lessons_for(pack, ["courses"])] == ["L1", "L2"]
     assert [l.id for l in core.lessons_for(pack, ["hiring"])] == ["L2"]
@@ -450,8 +457,9 @@ def test_after_action_and_the_lessons_pack():
     assert gate_with == gate and core.BAR["reversible"] == 70        # a lesson never moves the bar
 
     stray = lesson.model_copy(update={"source_receipt_hash": "0" * 64})
-    bad = aar.model_copy(update={"lessons": [stray]})
-    assert any("cites another battle" in f for f in core.check_after_action(bad, receipt, c.assumptions))
+    assert any("cites another battle" in f for f in core.check_lesson(stray, receipt))
+    bad = aar.model_copy(update={"receipt_hash": "0" * 64})
+    assert any("another receipt" in f for f in core.check_after_action(bad, receipt, c.assumptions))
 
 
 # ----------------------------------------------------------------------------- more is better: floors, no ceilings

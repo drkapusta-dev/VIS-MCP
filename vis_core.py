@@ -10,13 +10,16 @@ decides every form and every number:
 - the gates of each stage and the reversibility bar (decisions are taken in the
   70–100 % confidence range: 70 is the minimum, more is better),
 - which of GO / LEARN / STOP the evidence allows,
-- the Decision Brief's computed fields, the receipt hash, the lessons pack.
+- the Decision Brief's computed fields, the receipt hash, the lessons pack,
+- the after action: forecast accuracy (Brier), lateness, the owner-only rules for recording an
+  outcome and accepting a lesson, the lessons pack file.
 
 VIS assesses; the decision owner decides. Output is decision-support evidence,
 never a verdict, a settlement or a certification.
 """
 from __future__ import annotations
 
+import json
 import random
 import statistics
 from datetime import date, datetime
@@ -36,6 +39,9 @@ from vis_schemas import (
     DecisionReceipt,
     Diagnostics,
     Evidence,
+    ForecastAccuracy,
+    ForecastOutcome,
+    ForecastPiece,
     GateResult,
     Hypothesis,
     HypothesisScore,
@@ -675,24 +681,72 @@ def to_reference(receipt: DecisionReceipt, schema_id: str, schema_version: str) 
 # =============================================================================
 # Stages 9–10 — after action and the lessons pack
 # =============================================================================
-def forecast_score(confidence_percent: int, leader_held: bool) -> float:
+_OUTCOME_WORD = {"held": "held", "did_not_hold": "did not hold", "not_observable": "could not be observed"}
+
+
+def forecast_score(confidence_percent: int, held: bool) -> float:
     """Brier score of the stored confidence against what happened (0 = perfect, 1 = worst)."""
     p = confidence_percent / 100
-    return round((p - (1.0 if leader_held else 0.0)) ** 2, 4)
+    return round((p - (1.0 if held else 0.0)) ** 2, 4)
 
 
-def check_after_action(aar: AfterAction, receipt: DecisionReceipt,
-                       assumptions: Sequence[Assumption]) -> List[str]:
+def forecast_piece(label: str, confidence_percent: int, outcome: ForecastOutcome) -> ForecastPiece:
+    """Every step of one case's Brier score. An outcome that could not be observed is not scored."""
+    probability = confidence_percent / 100
+    if outcome == "not_observable":
+        return ForecastPiece(label=label, confidence=confidence_percent, outcome=outcome, probability=probability)
+    held = outcome == "held"
+    return ForecastPiece(
+        label=label, confidence=confidence_percent, outcome=outcome, probability=probability,
+        observed=1 if held else 0, error=round(probability - (1.0 if held else 0.0), 4),
+        brier=forecast_score(confidence_percent, held),
+    )
+
+
+def forecast_accuracy(cases: Sequence[Tuple[str, int, ForecastOutcome]]) -> ForecastAccuracy:
+    """Forecast accuracy from (label, stored confidence, recorded outcome) per case.
+
+    One scored case shows its pieces and nothing more: a single case cannot show calibration. From two
+    cases a mean Brier score is shown, still as a score and never as a calibration.
+    """
+    pieces = [forecast_piece(label, confidence, outcome) for label, confidence, outcome in cases]
+    scored = [p for p in pieces if p.brier is not None]
+    mean = round(sum(p.brier for p in scored) / len(scored), 4) if len(scored) >= 2 else None
+    if not pieces:
+        statement = "No after-action is recorded yet, so there is no forecast to compare."
+    elif not scored:
+        statement = "No scored case yet: an outcome that could not be observed is not scored."
+    elif len(scored) == 1:
+        p = scored[0]
+        statement = (f"One scored case ({p.label}): a forecast of {p.confidence} % against an outcome that "
+                     f"{_OUTCOME_WORD[p.outcome]} gives an error of {p.error:+.2f} and a Brier score of "
+                     f"{p.brier:.4f}. One case shows the pieces; it says nothing about calibration.")
+    else:
+        statement = (f"Mean Brier score over {len(scored)} scored cases: {mean:.4f} (0 is perfect; a forecast of "
+                     "50 % scores 0.25). A score is not a calibration: calibration needs many cases across the "
+                     "confidence range, and VIS does not claim one.")
+    return ForecastAccuracy(pieces=pieces, n_scored=len(scored), mean_brier=mean, statement=statement)
+
+
+def days_late(aar_date: date, recorded_at: datetime) -> int:
+    """Days between the review date and the day the outcome was recorded (UTC); 0 when on time or early."""
+    return max(0, (recorded_at.date() - aar_date).days)
+
+
+_CODE_FILLED = ("receipt_hash", "recorded_by", "recorded_at")
+
+
+def check_after_action(aar: AfterAction, receipt: DecisionReceipt, assumptions: Sequence[Assumption],
+                       brief: Optional[DecisionBrief] = None) -> List[str]:
     failures: List[str] = []
     if not verify_receipt(receipt):
         failures.append("after action: the receipt does not verify")
     if aar.receipt_hash != receipt.receipt_hash:
         failures.append("after action: written for another receipt")
-    for lesson in aar.lessons:
-        if lesson.source_receipt_hash != receipt.receipt_hash:
-            failures.append(f"lesson {lesson.id}: cites another battle")
-        if lesson.status != "PROPOSED":
-            failures.append(f"lesson {lesson.id}: a lesson starts PROPOSED; the decision owner accepts it")
+    if brief is not None and content_hash(brief) != receipt.brief_hash:
+        failures.append("after action: the brief is not the one the receipt carries")
+    if receipt.decision is None:
+        failures.append("after action: the receipt records no decision to review")
     known = {a.id for a in assumptions}
     unknown = [a for a in aar.assumption_failures if a not in known]
     if unknown:
@@ -700,7 +754,47 @@ def check_after_action(aar: AfterAction, receipt: DecisionReceipt,
     return failures
 
 
-def accept_lesson(lesson: Lesson, by: str, at: datetime) -> Lesson:
+def record_after_action(charter: Charter, receipt: DecisionReceipt, brief: DecisionBrief,
+                        assumptions: Sequence[Assumption], by: str, at: datetime,
+                        fields: Dict[str, object]) -> AfterAction:
+    """Build the after-action record for a receipt. Only the decision owner records the outcome.
+
+    Code fills the receipt hash, who recorded it and when; the review day defaults to the day of recording
+    (UTC). The record is new: it never changes the receipt, the brief or the decision.
+    """
+    if by != charter.roles.decision_owner:
+        raise ValueError("only the decision owner records the outcome; VIS assesses")
+    clash = [name for name in _CODE_FILLED if name in fields]
+    if clash:
+        raise ValueError(f"code fills {', '.join(clash)}; do not hand them in")
+    aar = AfterAction.model_validate({
+        "held_on": at.date(), **fields,
+        "receipt_hash": receipt.receipt_hash, "recorded_by": by, "recorded_at": at,
+    })
+    failures = check_after_action(aar, receipt, assumptions, brief)
+    if failures:
+        raise ValueError("; ".join(failures))
+    return aar
+
+
+def check_lesson(lesson: Lesson, receipt: DecisionReceipt) -> List[str]:
+    failures: List[str] = []
+    if not verify_receipt(receipt):
+        failures.append(f"lesson {lesson.id}: the receipt does not verify")
+    if lesson.source_receipt_hash != receipt.receipt_hash:
+        failures.append(f"lesson {lesson.id}: cites another battle")
+    if lesson.status != "PROPOSED":
+        failures.append(f"lesson {lesson.id}: a lesson starts PROPOSED; the decision owner accepts it")
+    return failures
+
+
+def accept_lesson(lesson: Lesson, by: str, at: datetime, decision_owner: str) -> Lesson:
+    """Only the decision owner of the lesson's battle accepts it. Acceptance puts it in the pack to be
+    loaded and shown; it never changes a bar, a gate or a threshold."""
+    if by != decision_owner:
+        raise ValueError("only the decision owner accepts a lesson; VIS proposes")
+    if lesson.status != "PROPOSED":
+        raise ValueError(f"lesson {lesson.id} is already {lesson.status}")
     data = lesson.model_dump()
     data.update(status="ACCEPTED", accepted_by=by, accepted_at=at)
     return Lesson(**data)
@@ -724,3 +818,31 @@ def load_lessons(case: CaseFile, pack: LessonsPack) -> Tuple[CaseFile, List[Less
     loaded = case.model_copy(update={"lessons_pack_hash": content_hash(pack),
                                      "lessons_loaded": [l.id for l in lessons]})
     return loaded, lessons
+
+
+# --- the pack file: JSONL, one header line (format, version, count, content hash), then one accepted
+#     lesson per line. A pack that does not match its recorded hash is refused, never half-loaded.
+PACK_FORMAT = "vis.lessons_pack.v1"
+
+
+def pack_to_jsonl(pack: LessonsPack) -> str:
+    header = {"format": PACK_FORMAT, "version": pack.version, "lessons": len(pack.lessons),
+              "hash": content_hash(pack)}
+    lines = [json.dumps(header, sort_keys=True, ensure_ascii=False)]
+    lines += [lesson.model_dump_json() for lesson in pack.lessons]
+    return "\n".join(lines) + "\n"
+
+
+def pack_from_jsonl(text: str) -> LessonsPack:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("the lessons pack file is empty")
+    header = json.loads(lines[0])
+    if not isinstance(header, dict) or header.get("format") != PACK_FORMAT:
+        raise ValueError(f"the lessons pack file is not {PACK_FORMAT}")
+    pack = LessonsPack(version=header.get("version"),
+                       lessons=[Lesson.model_validate_json(line) for line in lines[1:]])
+    if header.get("lessons") != len(pack.lessons) or header.get("hash") != content_hash(pack):
+        raise ValueError("the lessons pack does not match its recorded hash — it was changed outside VIS; "
+                         "nothing is loaded")
+    return pack
