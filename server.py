@@ -70,6 +70,13 @@ def _key(provider: str) -> str:
     return _interpolate(raw.get(provider, ""))  # raises if env missing
 
 
+_OPENAI_COMPAT_URLS = {
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "xai": "https://api.x.ai/v1/chat/completions",
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+}
+
+
 # =============================================================================
 # MULTI-PROVIDER CLIENT (shared v0/v1 seam)
 # =============================================================================
@@ -84,17 +91,13 @@ class AdvisoryClient:
         messages = ([{"role": "system", "content": system}] if system else []) + [
             {"role": "user", "content": user}
         ]
-        if m.provider in ("openrouter", "xai"):
-            url = (
-                "https://openrouter.ai/api/v1/chat/completions"
-                if m.provider == "openrouter"
-                else "https://api.x.ai/v1/chat/completions"
-            )
+        if m.provider in _OPENAI_COMPAT_URLS:
+            url = _OPENAI_COMPAT_URLS[m.provider]
             headers = {"Authorization": f"Bearer {_key(m.provider)}", "Content-Type": "application/json"}
             payload: Dict[str, Any] = {"model": m.model_id, "messages": messages, "max_tokens": m.max_tokens}
             if m.temperature is not None:
                 payload["temperature"] = m.temperature
-            resp = await self.http.post(url, headers=headers, json=payload)
+            resp = await self.http.post(url, headers=headers, json=payload, timeout=float(m.timeout))
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"].get("content") or ""
         if m.provider == "anthropic":
@@ -108,7 +111,12 @@ class AdvisoryClient:
                 payload["system"] = system
             if m.temperature is not None:
                 payload["temperature"] = m.temperature
-            resp = await self.http.post("https://api.anthropic.com/v1/messages", headers=headers, json=payload)
+            resp = await self.http.post(
+                "https://api.anthropic.com/v1/messages",
+                headers=headers,
+                json=payload,
+                timeout=float(m.timeout),
+            )
             resp.raise_for_status()
             return resp.json()["content"][0]["text"]
         raise ValueError(f"Unknown provider: {m.provider}")
@@ -176,7 +184,7 @@ async def list_tools() -> List[Tool]:
                     "question": {"type": "string"},
                     "system": {"type": "string", "default": ""},
                     "only": {"type": "array", "items": {"type": "string"},
-                             "description": "Optional model ids to limit to (e.g. ['opus','grok'])."},
+                             "description": "Optional model ids to limit to (e.g. ['neon','hydrogen'])."},
                     "synthesize": {"type": "boolean", "default": False,
                                    "description": "Also return one model-merged summary — a reading aid, "
                                                   "never the VIS synthesis stage (that is code)."},

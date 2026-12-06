@@ -246,3 +246,27 @@ def test_rate_limits_are_retried_once_and_refusals_are_not(store, monkeypatch):
     ask, calls = _scripted([_Status(403), json.dumps(HYPOTHESES)])
     out = run(vis_case.draft_stage(store, "quick-001", "hypotheses", [STAFF], "staff", ask, now=T0))
     assert len(calls) == 1 and "403" in out[0]
+
+
+def test_quick_vis_google_neon_staff_and_hydrogen_red_team(store):
+    neon = ModelConfig(
+        id="neon", name="Gemini 4 Neon", provider="google",
+        model_id="gemini-4-neon", family="google-neon",
+    )
+    hydrogen = ModelConfig(
+        id="hydrogen", name="Gemini 4 Hydrogen", provider="google",
+        model_id="gemini-4-hydrogen", family="google-hydrogen",
+    )
+    vis_case.start_case(
+        store, charter("quick-google-001"),
+        staff_family=vis_case.model_family(neon),
+        by="Recommender", role="human", family="human", now=T0,
+    )
+    out = run(vis_case.draft_stage(
+        store, "quick-google-001", "red_team", [neon, hydrogen], "red_team", fake_ask, now=T0,
+    ))
+    assert "neon: refused — the staff's family does not count as red team" in out
+    assert "hydrogen: stored" in out
+    record = store.load("quick-google-001")
+    assert [r.scorer_id for r in record.case.red_team] == ["hydrogen"]
+    assert [r.family for r in record.case.red_team] == ["google-hydrogen"]
