@@ -76,7 +76,12 @@ def is_refused(text: str) -> bool:
 
 
 @asynccontextmanager
-async def open_mcp_session(cases_dir: Path, config_path: Path, strip_keys: bool = True):
+async def open_mcp_session(
+    cases_dir: Path,
+    config_path: Path,
+    strip_keys: bool = True,
+    extra_env: Optional[Dict[str, str]] = None,
+):
     """Spawn ``python server.py`` over stdio with isolated storage and config."""
     env = dict(os.environ)
     env["VIS_CASES_DIR"] = str(cases_dir)
@@ -85,8 +90,11 @@ async def open_mcp_session(cases_dir: Path, config_path: Path, strip_keys: bool 
         for key in (
             "GEMINI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "ANTHROPIC_API_KEY",
             "VIS_STAFF_BASE_URL", "VIS_STAFF_API_KEY", "VIS_STAFF_MODEL_ID",
+            "VIS_EVIDENCE_SINK_DIR", "VIS_EVIDENCE_SINK_URL", "VIS_EVIDENCE_SINK_TOKEN",
         ):
             env.pop(key, None)
+    if extra_env:
+        env.update(extra_env)
     params = StdioServerParameters(
         command=sys.executable,
         args=["server.py"],

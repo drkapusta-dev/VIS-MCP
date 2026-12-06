@@ -39,6 +39,7 @@ from vis_schemas import (
     BriefProse,
     CaseFile,
     CaseRecord,
+    Cell,
     Charter,
     Evidence,
     FailureScenario,
@@ -52,14 +53,16 @@ from vis_schemas import (
     ProbabilityEstimate,
     RedTeamReport,
     Recommendation,
+    ScorerMatrix,
     Strict,
 )
 
 Ask = Callable[[ModelConfig, str, str], Awaitable[str]]
 
-STAGES = ("hypotheses", "hypotheses_add", "assumptions", "estimate", "red_team", "evidence",
-          "human_hand", "prose")
-DRAFTABLE = ("hypotheses", "hypotheses_add", "assumptions", "estimate", "red_team", "prose")
+STAGES = ("hypotheses", "hypotheses_add", "assumptions", "evidence", "blinding", "matrix",
+          "estimate", "red_team", "human_hand", "prose")
+DRAFTABLE = ("hypotheses", "hypotheses_add", "assumptions", "matrix", "estimate", "red_team", "prose")
+PERSONAS_DIR = Path(__file__).parent / "personas"
 _SAFE_ID = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 _RESERVED = {"lessons_pack", "lessons_proposed"}
 PACK_FILE = "lessons_pack.jsonl"            # accepted lessons only: versioned, content-hashed
@@ -199,9 +202,13 @@ class RedTeamDraft(Strict):
     biases: List[BiasFlag] = Field(default_factory=list)
 
 
+class MatrixDraft(Strict):
+    cells: Dict[str, Dict[str, Cell]]
+
+
 _DRAFT_TARGET = {
     "hypotheses": Hypotheses, "hypotheses_add": Hypotheses, "assumptions": Assumptions,
-    "estimate": EstimateDraft, "red_team": RedTeamDraft, "prose": BriefProse,
+    "matrix": MatrixDraft, "estimate": EstimateDraft, "red_team": RedTeamDraft, "prose": BriefProse,
 }
 
 
@@ -245,12 +252,49 @@ def start_case(store: CaseStore, charter: Dict[str, Any], staff_family: str, by:
     return record
 
 
+def blind_case(store: CaseStore, case_id: str, seed: Optional[int] = None,
+               now: Optional[datetime] = None) -> Tuple[CaseRecord, Dict[str, Any]]:
+    """Create and record deterministic hypothesis blinding in code; return the blinded view
+    (blinded_hypotheses + blinded_evidence) without exposing the true-id mapping."""
+    now = now or now_utc()
+    record = store.load(case_id)
+    _closed(record)
+    case = record.case
+    if not case.hypotheses:
+        raise ValueError("add hypotheses before creating blinding")
+    if not case.evidence:
+        raise ValueError("add evidence before creating blinding")
+    hids = [h.id for h in case.hypotheses]
+    if seed is None:
+        seed = int(core.content_hash([case.charter.case_id, sorted(hids)])[:8], 16)
+    blinding = core.make_blinding(hids, seed=seed)
+    case = case.model_copy(update={"blinding": blinding, "matrices": []})
+    update = _invalidate(record, "blinding")
+    update["case"] = case
+    update["log"] = list(record.log) + [
+        LogEntry(at=now, stage="blinding", by="code", role="code", family="code",
+                 note=f"seed {seed}; {len(hids)} hypotheses blinded")
+    ]
+    record = record.model_copy(update=update)
+    store.save(record)
+    view = {
+        "seed": seed,
+        "blinded_hypotheses": core.blinded_hypotheses(case.hypotheses, blinding),
+        "blinded_evidence": core.blinded_evidence(case.evidence),
+    }
+    return record, view
+
+
 def submit_stage(store: CaseStore, case_id: str, stage: str, payload: Any, by: str, role: str,
                  family: str, model: Optional[str] = None, note: str = "",
                  now: Optional[datetime] = None) -> Tuple[CaseRecord, List[str]]:
     """Validate and store one stage object. Returns the record and the stage's own check results."""
     if stage not in STAGES:
         raise ValueError(f"unknown stage {stage!r}; one of {', '.join(STAGES)}")
+    if stage == "blinding":
+        seed = payload.get("seed") if isinstance(payload, dict) else None
+        record, _ = blind_case(store, case_id, seed=seed, now=now)
+        return record, []
     now = now or now_utc()
     record = store.load(case_id)
     _closed(record)
@@ -263,7 +307,8 @@ def submit_stage(store: CaseStore, case_id: str, stage: str, payload: Any, by: s
         data = {"items": [{**item, "proposed_by": by} for item in data["items"]]}   # who answered
         new = Hypotheses.model_validate(data).items
         hyps = new if stage == "hypotheses" else list(case.hypotheses) + new
-        case = case.model_copy(update={"hypotheses": hyps})
+        # Changing hypotheses invalidates any prior blinding and blinded matrices.
+        case = case.model_copy(update={"hypotheses": hyps, "blinding": None, "matrices": []})
         feedback = core.check_hypotheses(hyps, case.charter.mode)
     elif stage == "assumptions":
         items = Assumptions.model_validate(_items(payload)).items
@@ -271,7 +316,22 @@ def submit_stage(store: CaseStore, case_id: str, stage: str, payload: Any, by: s
         feedback = core.check_assumptions(items, case.charter.mode)
     elif stage == "evidence":
         items = EvidenceList.model_validate(_items(payload)).items
-        case = case.model_copy(update={"evidence": items})
+        # Changing evidence invalidates any prior blinding and blinded matrices.
+        case = case.model_copy(update={"evidence": items, "blinding": None, "matrices": []})
+    elif stage == "matrix":
+        if case.blinding is None:
+            raise ValueError("create blinding first (stage 'blinding') before submitting a blinded matrix")
+        if not case.evidence:
+            raise ValueError("add evidence before submitting a blinded matrix")
+        raw_cells = payload["cells"] if isinstance(payload, dict) and "cells" in payload else payload
+        draft = MatrixDraft.model_validate({"cells": raw_cells})
+        matrix = ScorerMatrix(scorer_id=by, family=family, role=role, blinded=True, cells=draft.cells)
+        # Fail closed immediately if labels are unblinded, incomplete, or unknown.
+        core.unblind(matrix, case.blinding, [e.id for e in case.evidence])
+        matrices = [m for m in case.matrices if m.scorer_id != by] + [matrix]
+        case = case.model_copy(update={"matrices": matrices})
+        if role == "red_team" and family == case.staff_family:
+            feedback.append(f"{by}: the staff's family ({family}) does not count as red team")
     elif stage == "estimate":
         percent = payload["percent"] if isinstance(payload, dict) else payload
         estimate = ProbabilityEstimate(by=by, family=family, role=role, percent=percent)
@@ -326,6 +386,11 @@ _STAGE_RULES = {
         "most if wrong. Each critical one needs a kill indicator: an observable signal, a threshold, a monitoring "
         "cadence and the pre-set action (GO, LEARN or STOP). Ids A1, A2, …"
     ),
+    "matrix": (
+        "Score EVERY evidence item (E1, E2, …) against EVERY blinded hypothesis label (X1, X2, …) strictly as "
+        "'C' (Consistent), 'I' (Inconsistent — disproves/contradicts), 'N' (Not diagnostic), or '?' (Unknown). "
+        "Return JSON with key 'cells' mapping each evidence id to a dict of every blinded label -> cell."
+    ),
     "estimate": (
         "State the probability, 0–100, that the preferred option (or, if named, the least-disproved hypothesis) "
         "holds, and the reason in one sentence. Decisions are taken in the 70–100 range; never inflate a number "
@@ -376,17 +441,55 @@ def _context(record: CaseRecord, lessons: Sequence[Lesson]) -> str:
     return "\n".join(lines)
 
 
+def _load_persona(stage: str, role: str) -> str:
+    """Load the stage/role persona text from personas/ (public-repo safe)."""
+    filename = "ach_scorer.md" if stage == "matrix" else ("red_team.md" if role == "red_team" else "staff.md")
+    path = PERSONAS_DIR / filename
+    return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+
+
+def _blinded_context(record: CaseRecord, lessons: Sequence[Lesson]) -> str:
+    """Strictly blinded context for ACH matrix scoring: true H# ids, kind, proposer, and
+    designed_to_disconfirm are withheld."""
+    case = record.case
+    if case.blinding is None:
+        raise ValueError("blinding is required to build a blinded ACH prompt")
+    ch = case.charter
+    lines = [
+        f"Mode: {ch.mode} VIS · deadline {ch.deadline.isoformat()}",
+        f"Decision question: {ch.question.text()}",
+        f"Constraints: {', '.join(ch.intent.constraints)}",
+        "",
+        "Blinded hypotheses (labels X1..Xn only):",
+    ]
+    for h in core.blinded_hypotheses(case.hypotheses, case.blinding):
+        lines.append(f"- {h['label']}: {h['title']} — assumptions: {'; '.join(h['assumptions']) or 'none'}")
+    lines.append("")
+    lines.append("Evidence register (target hypothesis withheld):")
+    for e in core.blinded_evidence(case.evidence):
+        lines.append(f"- {e['id']} ({e['reliability']}, channel {e['channel']}, cutoff {e['cutoff']}): {e['statement']}")
+    ach_lessons = [l for l in lessons if l.stage in ("ach", "evidence")]
+    if ach_lessons:
+        lines.append("")
+        lines.append("Lessons from earlier decisions that apply:")
+        lines += [f"- [{l.stage}] {l.text}" for l in ach_lessons]
+    return "\n".join(lines)
+
+
 def build_prompt(record: CaseRecord, stage: str, role: str, lessons: Sequence[Lesson]) -> Tuple[str, str]:
     who = "the staff" if role == "staff" else "a red-team analyst"
+    persona = _load_persona(stage, role)
     schema = _DRAFT_TARGET[stage].model_json_schema()
+    prefix = f"{persona}\n\n" if persona else ""
     system = (
-        f"You are {who} of VIS (Vanguard Intelligence System), a decision-support method. AI structures and "
+        f"{prefix}You are {who} of VIS (Vanguard Intelligence System), a decision-support method. AI structures and "
         "challenges; humans decide — never write that AI decided. Separate facts from assumptions; never present "
         f"an assumption as a fact.\n\n{_STAGE_RULES[stage]}\n\n"
         "Answer with JSON only — no prose before or after — that validates against this JSON Schema:\n"
         + json.dumps(schema, ensure_ascii=False)
     )
-    return system, _context(record, lessons)
+    user = _blinded_context(record, lessons) if stage == "matrix" else _context(record, lessons)
+    return system, user
 
 
 def extract_json(text: str) -> Any:
@@ -468,6 +571,8 @@ async def draft_stage(store: CaseStore, case_id: str, stage: str, models: Sequen
         raise ValueError("no model to draft with")
     record = store.load(case_id)
     _closed(record)
+    if stage == "matrix" and record.case.blinding is None:
+        record, _ = blind_case(store, case_id, now=now)
     if role == "red_team":
         refused = [m.id for m in models if model_family(m) == record.case.staff_family]
         models = [m for m in models if model_family(m) != record.case.staff_family]
@@ -735,7 +840,21 @@ def next_steps(record: CaseRecord, today: Optional[date] = None,
     if not any(e.role in ("staff", "human") for e in case.estimates):
         todo.append("estimate (the staff's or the decision owner's percent)")
     if case.charter.mode == "standard":
-        todo.append("Standard VIS stages (evidence, blinded matrices, red team) — step 4")
+        if not case.evidence:
+            todo.append("evidence (register with source_ref or tacit attribution)")
+        if case.blinding is None:
+            todo.append("blinding (vis-step stage='blinding')")
+        red_mat_families = {m.family for m in case.matrices if m.role == "red_team" and m.family != case.staff_family}
+        if not any(m.role == "staff" for m in case.matrices) or len(red_mat_families) < core.RED_TEAM_MIN_FAMILIES:
+            todo.append(f"matrix (blinded ACH: staff + ≥ {core.RED_TEAM_MIN_FAMILIES} independent red-team families)")
+        red_rep_families = {r.family for r in case.red_team if r.family != case.staff_family}
+        if len(red_rep_families) < core.RED_TEAM_MIN_FAMILIES:
+            todo.append(f"red_team (≥ {core.RED_TEAM_MIN_FAMILIES} independent red-team families)")
+        red_est_families = {e.family for e in case.estimates if e.role == "red_team" and e.family != case.staff_family}
+        if len(red_est_families) < core.RED_TEAM_MIN_FAMILIES:
+            todo.append(f"estimate (≥ {core.RED_TEAM_MIN_FAMILIES} independent red-team families)")
+    if case.charter.reversibility in core.HUMAN_HAND_REQUIRED and case.human_hand is None:
+        todo.append("human_hand (decision owner, role='human')")
     if record.gate is None:
         todo.append("gate")
     if record.prose is None:
@@ -786,9 +905,16 @@ def summary(record: CaseRecord, today: Optional[date] = None,
         f"# {ch.case_id} — {ch.mode} VIS · {ch.reversibility} · decision owner {ch.roles.decision_owner}",
         f"**Question:** {ch.question.text()}",
         f"**Hypotheses:** {len(case.hypotheses)} · **assumptions:** {len(case.assumptions)} · "
-        f"**evidence:** {len(case.evidence)} · **estimates:** {len(case.estimates)} · "
-        f"**red team:** {len(case.red_team)} · **lessons loaded:** {', '.join(case.lessons_loaded) or 'none'}",
+        f"**evidence:** {len(case.evidence)} · **matrices:** {len(case.matrices)} · "
+        f"**estimates:** {len(case.estimates)} · **red team:** {len(case.red_team)} · "
+        f"**lessons loaded:** {', '.join(case.lessons_loaded) or 'none'}",
     ]
+    if record.diagnostics is not None:
+        d = record.diagnostics
+        lines.append(
+            f"**ACH Diagnostics:** leader {d.leader} (margin {d.margin}) · most contradicted {d.most_contradicted} · "
+            f"most diagnostic {', '.join(d.most_diagnostic) or 'none'} · flip item {d.flip_item or 'none'}"
+        )
     if record.gate is not None:
         g = record.gate
         lines.append(f"**Gate:** {g.recommendation} · {g.confidence} % ({g.headroom:+d} against {g.bar} %) · "

@@ -12,6 +12,7 @@ data boundary).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from pathlib import Path
@@ -29,8 +30,9 @@ from typing import get_args
 from pydantic import ValidationError
 
 import vis_case
+import vis_core
 from vis_schemas import (
-    AdvisoryResponse, AskAllResult, FailedStage, ForecastOutcome, ModelConfig, Stage,
+    AdvisoryResponse, AskAllResult, FailedStage, ForecastOutcome, ModelConfig, Stage, _not_local_path,
 )
 
 # =============================================================================
@@ -190,12 +192,65 @@ async def ask_all(question: str, system: str = "", only: Optional[List[str]] = N
 
 
 # =============================================================================
-# SINK SEAM (dormant in v0; v2 wires this to the evidence backend over a boundary)
+# SINK SEAM (opt-in over data boundary; pure no-op unless VIS_EVIDENCE_SINK_* is set)
 # =============================================================================
+def _check_reference_contract(payload: Dict[str, Any]) -> None:
+    if payload.get("source_system") != "vis":
+        raise ValueError("evidence reference source_system must be 'vis'")
+    if not (payload.get("schema_id") and payload.get("schema_version")):
+        raise ValueError("evidence reference requires schema_id and schema_version")
+    if not (payload.get("receipt_id") or payload.get("receipt_hash")):
+        raise ValueError("evidence reference requires receipt_id or receipt_hash")
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k.endswith("_ref") and isinstance(v, str):
+                    _not_local_path(v)
+                _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    _walk(payload)
+
+
 async def emit_to_sink(payload: Dict[str, Any]) -> Optional[str]:
-    """v0 no-op. v2: emit an external-trust-artifact-reference dict to the evidence
-    backend (HTTP/file) — never an import, never a finality-layer call."""
-    return None
+    """Emit an external-evidence-artifact reference dict across a data boundary (file JSONL
+    and/or HTTP POST) when VIS_EVIDENCE_SINK_DIR / VIS_EVIDENCE_SINK_URL are configured.
+    Pure no-op when unset. Never imports backend code; never calls a finality layer.
+    Reference != verification: carried, not attested."""
+    sink_dir = (os.getenv("VIS_EVIDENCE_SINK_DIR") or "").strip()
+    sink_url = (os.getenv("VIS_EVIDENCE_SINK_URL") or "").strip()
+    if not sink_dir and not sink_url:
+        return None
+    _check_reference_contract(payload)
+    targets: List[str] = []
+    if sink_dir:
+        root = Path(sink_dir).expanduser()
+        root.mkdir(parents=True, exist_ok=True)
+        os.chmod(root, 0o700)
+        out = root / "vis_evidence_refs.jsonl"
+        line = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(line)
+        finally:
+            if out.exists():
+                os.chmod(out, 0o600)
+        targets.append("file")
+    if sink_url:
+        if not (sink_url.startswith("http://") or sink_url.startswith("https://")):
+            raise ValueError(f"VIS_EVIDENCE_SINK_URL must start with http:// or https://: {sink_url!r}")
+        headers = {"Content-Type": "application/json"}
+        token = (os.getenv("VIS_EVIDENCE_SINK_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        resp = await client.http.post(sink_url, headers=headers, json=payload, timeout=30.0)
+        resp.raise_for_status()
+        targets.append("http")
+    return f"Evidence reference emitted to {'+'.join(targets)} sink (carried, not attested)."
 
 
 # =============================================================================
@@ -263,8 +318,10 @@ VIS_TOOLS = [
         name="vis-step",
         description="Fill one stage of a case. Either hand in `payload` (with by/role/family), or set `draft_with` "
                     "to model ids and VIS asks those models, validates their JSON and stores it marked with who "
-                    "answered. Stages: hypotheses, hypotheses_add, assumptions, estimate, red_team, evidence, "
-                    "human_hand (the decision owner only), prose (the brief's text). Returns the stage's checks.",
+                    "answered. Stages: hypotheses, hypotheses_add, assumptions, evidence, blinding (pure code; "
+                    "generates deterministic X1..Xn blinding and returns the blinded view), matrix (blinded ACH "
+                    "cells keyed by evidence id -> X1..Xn), estimate, red_team, human_hand (decision owner only, "
+                    "role='human'), prose (the brief's text). Returns the stage's checks.",
         inputSchema={"type": "object", "properties": {
             "case_id": {"type": "string"},
             "stage": {"type": "string", "enum": list(vis_case.STAGES)},
@@ -400,6 +457,14 @@ async def vis_call(name: str, args: Dict[str, Any]) -> str:
         return vis_case.summary(record) + ("\n\n" + loaded if loaded else "")
     if name == "vis-step":
         case_id, stage = args["case_id"], args["stage"]
+        if stage == "blinding":
+            seed = args.get("payload", {}).get("seed") if isinstance(args.get("payload"), dict) else None
+            record, view = vis_case.blind_case(STORE, case_id, seed=seed)
+            return (
+                "Blinding recorded in code (true hypothesis mapping withheld from scorers).\n\n"
+                + "```json\n" + json.dumps(view, indent=2, ensure_ascii=False) + "\n```\n\n"
+                + vis_case.summary(record)
+            )
         if args.get("draft_with") or (stage == "red_team" and "payload" not in args):
             role = args.get("draft_role") or ("red_team" if stage == "red_team" else "staff")
             ids = args.get("draft_with") or (DEFAULTS.get("red_team") if role == "red_team" else
@@ -418,8 +483,17 @@ async def vis_call(name: str, args: Dict[str, Any]) -> str:
         record = vis_case.decide_case(STORE, args["case_id"], args["choice"], by=args["by"], reason=args["reason"])
         return vis_case.summary(record)
     if name == "vis-brief":
-        _, page, path = vis_case.brief_case(STORE, args["case_id"], date.fromisoformat(args["aar_date"]))
-        return page + f"\n_Saved in the private case folder as {path.name}._"
+        record, page, path = vis_case.brief_case(STORE, args["case_id"], date.fromisoformat(args["aar_date"]))
+        sink_note = None
+        if (os.getenv("VIS_EVIDENCE_SINK_DIR") or "").strip() or (os.getenv("VIS_EVIDENCE_SINK_URL") or "").strip():
+            schema_id = (os.getenv("VIS_EVIDENCE_SCHEMA_ID") or "vis.external_evidence_ref.v1").strip()
+            schema_ver = (os.getenv("VIS_EVIDENCE_SCHEMA_VERSION") or "1.0").strip()
+            ref = vis_core.to_reference(record.receipt, schema_id=schema_id, schema_version=schema_ver)
+            sink_note = await emit_to_sink(ref)
+        footer = f"\n_Saved in the private case folder as {path.name}._"
+        if sink_note:
+            footer += f"\n_{sink_note}_"
+        return page + footer
     if name == "vis-show":
         if args.get("case_id"):
             return vis_case.show_case(STORE, args["case_id"])

@@ -38,13 +38,13 @@ Gate (GO / LEARN / STOP) → Decision Brief + DecisionReceipt → After action �
 | `ask-all`, `list-models` (MCP tools) | live — one question to N models concurrently |
 | `vis_schemas.py` — typed objects of every stage | built, tested |
 | `vis_core.py` — Occam order, blinding, ACH scoring and its four diagnostics, gates, reversibility bar, brief, receipt hash, lessons pack | built, tested, no model calls |
-| `vis_case.py` + MCP tools `vis-start`, `vis-step`, `vis-gate`, `vis-decide`, `vis-brief`, `vis-show` — **Quick VIS** over a private case file | built, tested (models faked in tests) |
+| `vis_case.py` + MCP tools `vis-start`, `vis-step`, `vis-gate`, `vis-decide`, `vis-brief`, `vis-show` — **Quick & Standard VIS** over a private case file (including deterministic `blinding`, blinded ACH `matrix`, `evidence`, `human_hand`) | built, tested |
 | MCP tool `vis-aar` — the decision owner records the outcome of a briefed decision (planned · happened · learned · next step · outcome against the forecast · failed stage); forecast accuracy (Brier) in `vis_core.py` | built, tested, no model call |
 | MCP tool `vis-lesson` — propose, owner-only accept / reject / withdraw, list; the accepted lessons pack (JSONL, versioned, content-hashed) that `vis-start` loads | built, tested, no model call |
-| Standard and Red Team modes over MCP (evidence register, blinded matrices) | **not yet** (core exists) |
+| `personas/` (`staff.md`, `red_team.md`, `ach_scorer.md`) wired into `build_prompt()` | built, tested |
 | Amending a threshold | **by design outside code** — a `threshold_proposal` is stored for the owner's amendment and never applied by code |
 | A dedicated staff-voice provider | built, tested (`openai_compat` provider with env-only `base_url`, `api_key`, `model_id` and concrete `family`) |
-| Emitting the receipt to an evidence backend | dormant seam (`emit_to_sink` is a no-op) |
+| Emitting the receipt to an evidence backend (`EVIDENCE_SEAM`) | built, tested — opt-in via `VIS_EVIDENCE_SINK_DIR` (JSONL) and/or `VIS_EVIDENCE_SINK_URL` (HTTP POST); pure no-op when unset |
 
 `ask-all synthesize=true` lets one model merge the answers. That is a convenience for reading red-team
 answers side by side — never the synthesis stage, which is code.
@@ -70,7 +70,7 @@ VIS-MCP/
 ├── vis_core.py           # the pure-code pipeline core: ordering, blinding, scoring, gates, receipt, forecast accuracy, lessons
 ├── vis_case.py           # the case store and handlers (submit or draft, gate, decide, brief, after action, lessons)
 ├── config.yaml           # env-only keys; model list; fail-closed
-├── personas/             # stage personas (to come with the pipeline tools)
+├── personas/             # role & stage personas (staff.md, red_team.md, ach_scorer.md)
 ├── docs/EVIDENCE_SEAM.md # the reference-dict contract VIS emits (data boundary, not a code import)
 ├── tests/                # no network
 └── pyproject.toml
@@ -119,8 +119,13 @@ the same folder.
 - **A lesson never moves a threshold.** A `threshold_proposal` is carried and shown as a proposal for the owner's
   amendment; no code reads a lesson when it gates.
 
-## Tests
-Offline unit + MCP `stdio` subprocess tests (no network, leaves `.venv` and `~/.vis/cases` untouched via isolated `VIS_CASES_DIR`):
+## Standalone `.venv` and Tests
+Build a self-contained virtual environment and run the offline unit + MCP `stdio` subprocess tests (no network, leaves `~/.vis/cases` untouched via isolated `VIS_CASES_DIR`):
+```
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/python -m pytest tests/ -v -p no:cacheprovider
+```
+Or without touching any `.venv`:
 ```
 uv run --no-project --with pytest --with pytest-asyncio --with "mcp>=1.27,<2" --with pydantic --with httpx --with instructor --with pyyaml --with tenacity --with rich python -m pytest tests/ -v -p no:cacheprovider
 ```
@@ -136,3 +141,6 @@ Endpoints, model slugs and API keys come from environment variables only. Never 
   `http://127.0.0.1:8000/v1`, normalized to `/chat/completions`), `VIS_STAFF_API_KEY`, and `VIS_STAFF_MODEL_ID`.
   A local endpoint without authentication should still pass a non-empty placeholder (e.g. `VIS_STAFF_API_KEY=local`)
   rather than bypassing fail-closed checks.
+- **Opt-in `EVIDENCE_SEAM` sink (`emit_to_sink`):** set `VIS_EVIDENCE_SINK_DIR` (append-only `vis_evidence_refs.jsonl`)
+  and/or `VIS_EVIDENCE_SINK_URL` (HTTP POST, optional `VIS_EVIDENCE_SINK_TOKEN`). Unset = pure no-op. Reference ≠
+  verification (carried, not attested).
