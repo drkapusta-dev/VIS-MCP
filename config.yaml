@@ -22,6 +22,10 @@ models:
     family: custom-staff
     temperature: 0.3
     timeout: 180
+    # reasoning off: the answer comes without the model's thinking text
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: false
   - id: challenger
     name: Sovereign Red Team Challenger
     provider: openai_compat

@@ -38,6 +38,8 @@ class ModelConfig(BaseModel):
     temperature: Optional[float] = 0.3
     max_tokens: int = 4096
     timeout: int = 120
+    # extra request fields for an openai_compat server, e.g. {"chat_template_kwargs": {"enable_thinking": false}}
+    extra_body: Dict[str, Any] = Field(default_factory=dict)
     # "native" | "tool_use" | "prompt_parse"
     structured_output: Literal["native", "tool_use", "prompt_parse"] = "native"
 

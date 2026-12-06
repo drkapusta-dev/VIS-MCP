@@ -141,6 +141,13 @@ def test_openai_compat_provider_ask_and_fail_closed(monkeypatch):
     assert seen["url"] == "http://127.0.0.1:8080/v1/chat/completions"
     assert seen["auth"] == "Bearer local"
     assert seen["body"]["model"] == "custom-model-v1"
+    assert "chat_template_kwargs" not in seen["body"]
+
+    # extra_body fields are merged into the request (e.g. reasoning switched off)
+    plain, staff = staff, staff.model_copy(update={"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}})
+    assert asyncio.run(run_ask()) == "STAFF_OK"
+    assert seen["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    staff = plain
 
     # Full /chat/completions URL is preserved without duplication
     monkeypatch.setenv("VIS_STAFF_BASE_URL", "https://example.test/v1/chat/completions")

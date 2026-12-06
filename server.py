@@ -132,6 +132,8 @@ class AdvisoryClient:
             payload: Dict[str, Any] = {"model": model_slug, "messages": messages, "max_tokens": m.max_tokens}
             if m.temperature is not None:
                 payload["temperature"] = m.temperature
+            if m.provider == "openai_compat":
+                payload.update(m.extra_body)
             resp = await self.http.post(url, headers=headers, json=payload, timeout=float(m.timeout))
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"].get("content") or ""
