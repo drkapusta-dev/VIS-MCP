@@ -141,6 +141,11 @@ Endpoints, model slugs and API keys come from environment variables only. Never 
   `http://127.0.0.1:8000/v1`, normalized to `/chat/completions`), `VIS_STAFF_API_KEY`, and `VIS_STAFF_MODEL_ID`.
   A local endpoint without authentication should still pass a non-empty placeholder (e.g. `VIS_STAFF_API_KEY=local`)
   rather than bypassing fail-closed checks.
+- **Sovereign OpenAI-compatible red-team slots (`challenger`, `skeptic`):** Standard VIS with Blinded ACH requires
+  `>= 2` independent non-staff families (`RED_TEAM_MIN_FAMILIES = 2`). Configure `challenger` via `VIS_RED_BASE_URL`,
+  `VIS_RED_API_KEY`, `VIS_RED_MODEL_ID` (`family: custom-red-challenger`) and `skeptic` via `VIS_RED2_BASE_URL`,
+  `VIS_RED2_API_KEY`, `VIS_RED2_MODEL_ID` (`family: custom-red-skeptic`). Optionally set
+  `VIS_RED_TEAM_MODELS=challenger,skeptic` to override `defaults.red_team` without editing `config.yaml`.
 - **Opt-in `EVIDENCE_SEAM` sink (`emit_to_sink`):** set `VIS_EVIDENCE_SINK_DIR` (append-only `vis_evidence_refs.jsonl`)
   and/or `VIS_EVIDENCE_SINK_URL` (HTTP POST, optional `VIS_EVIDENCE_SINK_TOKEN`). Unset = pure no-op. Reference ≠
   verification (carried, not attested).

@@ -430,6 +430,13 @@ async def _draft_ask(m: ModelConfig, system: str, user: str) -> str:
     return await client.ask(m.model_copy(update={"max_tokens": max(m.max_tokens, DRAFT_MAX_TOKENS)}), system, user)
 
 
+def _default_red_team_ids() -> List[str]:
+    raw = (os.getenv("VIS_RED_TEAM_MODELS") or "").strip()
+    if raw:
+        return [x.strip() for x in raw.split(",") if x.strip()]
+    return list(DEFAULTS.get("red_team") or [])
+
+
 def _model(model_id: str) -> ModelConfig:
     for m in MODELS:
         if m.id == model_id:
@@ -467,7 +474,7 @@ async def vis_call(name: str, args: Dict[str, Any]) -> str:
             )
         if args.get("draft_with") or (stage == "red_team" and "payload" not in args):
             role = args.get("draft_role") or ("red_team" if stage == "red_team" else "staff")
-            ids = args.get("draft_with") or (DEFAULTS.get("red_team") if role == "red_team" else
+            ids = args.get("draft_with") or (_default_red_team_ids() if role == "red_team" else
                                              [DEFAULTS.get("staff_model")])
             models = [_model(i) for i in ids if i]
             lines = await vis_case.draft_stage(STORE, case_id, stage, models, role, _draft_ask)

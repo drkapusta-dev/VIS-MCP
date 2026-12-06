@@ -544,3 +544,88 @@ async def test_stdio_standard_irreversible_negative_guards(tmp_path: Path, vis_c
         assert "no channel was designed to disconfirm the leader H1" in gate_fail
         assert "needs the decision owner's human hand" in gate_fail
         assert "red team: reports from 1 independent model families" in gate_fail
+
+
+@pytest.mark.asyncio
+async def test_sovereign_standard_blinded_ach_without_google(tmp_path: Path, monkeypatch):
+    """Standard VIS with Blinded ACH runs fully sovereignly via staff + challenger + skeptic
+    (zero Google models, GEMINI_API_KEY unset, VIS_RED_TEAM_MODELS override)."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("VIS_RED_TEAM_MODELS", "challenger,skeptic")
+
+    store = vis_case.CaseStore(tmp_path / "cases")
+    monkeypatch.setattr(server, "STORE", store)
+
+    case_id = f"std-sov-{uuid.uuid4().hex[:8]}"
+    await server.vis_call("vis-start", {
+        "charter": _std_charter(case_id, reversibility="reversible"),
+        "staff_model": "staff",
+        "by": RECOMMENDER, "role": "human", "family": "human",
+    })
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "hypotheses", "payload": _std_hypotheses(),
+        "by": "staff", "role": "staff", "family": "custom-staff",
+    })
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "assumptions", "payload": _std_assumptions(),
+        "by": "staff", "role": "staff", "family": "custom-staff",
+    })
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "evidence", "payload": _std_evidence(disconfirm_h1=True),
+        "by": "staff", "role": "staff", "family": "custom-staff",
+    })
+    blind_txt = await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "blinding", "payload": {"seed": 77},
+    })
+    view = json.loads(re.search(r"```json\n(.*?)\n```", blind_txt, re.DOTALL).group(1))
+    cells = _cells_favouring_h1(view["blinded_hypotheses"])
+
+    drafted_models: List[str] = []
+
+    async def fake_draft_ask(m: ModelConfig, system: str, user: str) -> str:
+        assert m.provider == "openai_compat", f"unexpected non-sovereign model called: {m.id}"
+        drafted_models.append(m.id)
+        if "VIS Blinded ACH Scorer Persona" in system:
+            assert "X1" in user and "H1" not in user
+            return json.dumps({"cells": cells})
+        if '"premortem"' in system or "premortem" in user.lower():
+            return json.dumps(_std_red_team(m.id))
+        if '"percent"' in system or "percent" in user.lower():
+            return json.dumps({"percent": 82, "reason": f"{m.id} sovereign assessment"})
+        raise AssertionError(f"unexpected prompt for {m.id}")
+
+    monkeypatch.setattr(server, "_draft_ask", fake_draft_ask)
+
+    # 1. Blinded ACH matrix: staff + sovereign red_team pair (challenger, skeptic)
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "matrix", "draft_with": ["staff"], "draft_role": "staff",
+    })
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "matrix",
+        "draft_with": ["challenger", "skeptic"], "draft_role": "red_team",
+    })
+    # 2. Estimates: staff + sovereign red_team pair
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "estimate", "draft_with": ["staff"], "draft_role": "staff",
+    })
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "estimate",
+        "draft_with": ["challenger", "skeptic"], "draft_role": "red_team",
+    })
+    # 3. Red team WITHOUT draft_with -> uses VIS_RED_TEAM_MODELS="challenger,skeptic"
+    rt_out = await server.vis_call("vis-step", {"case_id": case_id, "stage": "red_team"})
+    assert "challenger: stored" in rt_out and "skeptic: stored" in rt_out
+
+    await server.vis_call("vis-step", {
+        "case_id": case_id, "stage": "prose", "payload": _std_prose(),
+        "by": "staff", "role": "staff", "family": "custom-staff",
+    })
+    gate_txt = await server.vis_call("vis-gate", {"case_id": case_id})
+    assert "**Gate:** GO · 82 % (+12 against 70 %) · allowed GO, LEARN, STOP" in gate_txt
+    assert set(drafted_models) == {"staff", "challenger", "skeptic"}
+
+    rec = store.load(case_id)
+    assert {r.family for r in rec.case.red_team} == {"custom-red-challenger", "custom-red-skeptic"}
+    assert {m.family for m in rec.case.matrices if m.role == "red_team"} == {
+        "custom-red-challenger", "custom-red-skeptic",
+    }

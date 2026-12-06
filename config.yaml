@@ -6,6 +6,10 @@ api_keys:
 # `staff` is a dedicated OpenAI-compatible staff voice configured entirely via environment
 # variables (VIS_STAFF_BASE_URL, VIS_STAFF_API_KEY, VIS_STAFF_MODEL_ID) with a concrete family
 # distinct from red-team models.
+# `challenger` and `skeptic` are sovereign OpenAI-compatible red-team slots (distinct concrete
+# families) so Standard VIS with Blinded ACH (RED_TEAM_MIN_FAMILIES = 2) can run fully sovereign
+# without Google once two independent endpoints/models are connected. Set VIS_RED_TEAM_MODELS
+# (e.g. "challenger,skeptic") to override defaults.red_team without editing this file.
 # Google model slugs are EXTERNAL catalog facts — confirmed against the live Google Gemini API
 # (GET /v1beta/openai/models) on 2026-12-06.
 models:
@@ -17,6 +21,24 @@ models:
     model_id: ${VIS_STAFF_MODEL_ID}
     family: custom-staff
     temperature: 0.3
+    timeout: 180
+  - id: challenger
+    name: Sovereign Red Team Challenger
+    provider: openai_compat
+    base_url: ${VIS_RED_BASE_URL}
+    api_key: ${VIS_RED_API_KEY}
+    model_id: ${VIS_RED_MODEL_ID}
+    family: custom-red-challenger
+    temperature: 0.4
+    timeout: 180
+  - id: skeptic
+    name: Sovereign Red Team Skeptic
+    provider: openai_compat
+    base_url: ${VIS_RED2_BASE_URL}
+    api_key: ${VIS_RED2_API_KEY}
+    model_id: ${VIS_RED2_MODEL_ID}
+    family: custom-red-skeptic
+    temperature: 0.4
     timeout: 180
   - id: neon
     name: Gemini 4 Neon

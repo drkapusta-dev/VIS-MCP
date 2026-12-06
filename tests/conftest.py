@@ -37,6 +37,24 @@ models:
     family: custom-staff
     temperature: 0.3
     timeout: 180
+  - id: challenger
+    name: Sovereign Red Team Challenger
+    provider: openai_compat
+    base_url: ${VIS_RED_BASE_URL}
+    api_key: ${VIS_RED_API_KEY}
+    model_id: ${VIS_RED_MODEL_ID}
+    family: custom-red-challenger
+    temperature: 0.4
+    timeout: 180
+  - id: skeptic
+    name: Sovereign Red Team Skeptic
+    provider: openai_compat
+    base_url: ${VIS_RED2_BASE_URL}
+    api_key: ${VIS_RED2_API_KEY}
+    model_id: ${VIS_RED2_MODEL_ID}
+    family: custom-red-skeptic
+    temperature: 0.4
+    timeout: 180
   - id: neon
     name: Gemini 4 Neon
     provider: google
@@ -90,6 +108,9 @@ async def open_mcp_session(
         for key in (
             "GEMINI_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "ANTHROPIC_API_KEY",
             "VIS_STAFF_BASE_URL", "VIS_STAFF_API_KEY", "VIS_STAFF_MODEL_ID",
+            "VIS_RED_BASE_URL", "VIS_RED_API_KEY", "VIS_RED_MODEL_ID",
+            "VIS_RED2_BASE_URL", "VIS_RED2_API_KEY", "VIS_RED2_MODEL_ID",
+            "VIS_RED_TEAM_MODELS",
             "VIS_EVIDENCE_SINK_DIR", "VIS_EVIDENCE_SINK_URL", "VIS_EVIDENCE_SINK_TOKEN",
         ):
             env.pop(key, None)

@@ -34,6 +34,17 @@ def test_config_parses():
     assert by_id["staff"].provider == "openai_compat"
     assert by_id["staff"].base_url == "${VIS_STAFF_BASE_URL}"
     assert by_id["staff"].family == "custom-staff"
+    assert by_id["challenger"].provider == "openai_compat"
+    assert by_id["challenger"].base_url == "${VIS_RED_BASE_URL}"
+    assert by_id["challenger"].api_key == "${VIS_RED_API_KEY}"
+    assert by_id["challenger"].model_id == "${VIS_RED_MODEL_ID}"
+    assert by_id["challenger"].family == "custom-red-challenger"
+    assert by_id["skeptic"].provider == "openai_compat"
+    assert by_id["skeptic"].base_url == "${VIS_RED2_BASE_URL}"
+    assert by_id["skeptic"].api_key == "${VIS_RED2_API_KEY}"
+    assert by_id["skeptic"].model_id == "${VIS_RED2_MODEL_ID}"
+    assert by_id["skeptic"].family == "custom-red-skeptic"
+    assert len({by_id["staff"].family, by_id["challenger"].family, by_id["skeptic"].family}) == 3
     assert by_id["neon"].provider == "google"
     assert by_id["neon"].model_id == "gemini-4-neon"
     assert by_id["hydrogen"].provider == "google"
@@ -185,4 +196,64 @@ def test_google_provider_ask_and_fail_closed(monkeypatch):
     assert seen["body"]["messages"] == [
         {"role": "system", "content": "sys"},
         {"role": "user", "content": "hi"},
+    ]
+
+
+def test_sovereign_red_team_slots_fail_closed_and_dispatch(monkeypatch):
+    import asyncio
+    import json
+    import httpx
+    import pytest
+    import server
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for var in (
+        "VIS_RED_BASE_URL", "VIS_RED_API_KEY", "VIS_RED_MODEL_ID",
+        "VIS_RED2_BASE_URL", "VIS_RED2_API_KEY", "VIS_RED2_MODEL_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    challenger = server._model("challenger")
+    skeptic = server._model("skeptic")
+    assert challenger.family == "custom-red-challenger"
+    assert skeptic.family == "custom-red-skeptic"
+    assert challenger.family != server._model("staff").family
+    assert skeptic.family != server._model("staff").family
+    assert challenger.family != skeptic.family
+
+    with pytest.raises(RuntimeError, match="VIS_RED_MODEL_ID"):
+        asyncio.run(server.client.ask(challenger, "sys", "hi"))
+    with pytest.raises(RuntimeError, match="VIS_RED2_MODEL_ID"):
+        asyncio.run(server.client.ask(skeptic, "sys", "hi"))
+
+    monkeypatch.setenv("VIS_RED_BASE_URL", "http://127.0.0.1:28036/v1")
+    monkeypatch.setenv("VIS_RED_API_KEY", "red1-key")
+    monkeypatch.setenv("VIS_RED_MODEL_ID", "sovereign-red-1")
+    monkeypatch.setenv("VIS_RED2_BASE_URL", "http://127.0.0.1:28037/v1")
+    monkeypatch.setenv("VIS_RED2_API_KEY", "red2-key")
+    monkeypatch.setenv("VIS_RED2_MODEL_ID", "sovereign-red-2")
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append((str(request.url), request.headers.get("authorization"), body["model"]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"OK:{body['model']}"}}]})
+
+    async def run_both():
+        c = server.AdvisoryClient()
+        await c.http.aclose()
+        c.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            r1 = await c.ask(challenger, "sys", "challenge")
+            r2 = await c.ask(skeptic, "sys", "challenge")
+            return r1, r2
+        finally:
+            await c.close()
+
+    r1, r2 = asyncio.run(run_both())
+    assert (r1, r2) == ("OK:sovereign-red-1", "OK:sovereign-red-2")
+    assert calls == [
+        ("http://127.0.0.1:28036/v1/chat/completions", "Bearer red1-key", "sovereign-red-1"),
+        ("http://127.0.0.1:28037/v1/chat/completions", "Bearer red2-key", "sovereign-red-2"),
     ]
