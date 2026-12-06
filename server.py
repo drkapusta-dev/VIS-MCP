@@ -24,11 +24,14 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
 
 from datetime import date
+from typing import get_args
 
 from pydantic import ValidationError
 
 import vis_case
-from vis_schemas import AdvisoryResponse, AskAllResult, ModelConfig
+from vis_schemas import (
+    AdvisoryResponse, AskAllResult, FailedStage, ForecastOutcome, ModelConfig, Stage,
+)
 
 # =============================================================================
 # CONFIG (env-only keys; fail-closed on missing env)
@@ -258,8 +261,60 @@ VIS_TOOLS = [
     ),
     Tool(
         name="vis-show",
-        description="Show a case (state, gate, who answered, what is next), or list the cases.",
+        description="Show a case (state, gate, after-action status, who answered, what is next), or list the cases "
+                    "with where each after-action stands.",
         inputSchema={"type": "object", "properties": {"case_id": {"type": "string"}}},
+    ),
+    Tool(
+        name="vis-aar",
+        description="After action (stage 9): the decision owner records what happened to a briefed decision, as a NEW "
+                    "record that cites the receipt hash. It never edits the receipt, the brief or the decision, and "
+                    "no model is called. Refused without a brief and receipt, or when `by` is not the decision "
+                    "owner. Recording after the review date is allowed and shown as late. Code computes the "
+                    "forecast accuracy (Brier) from the stored confidence and `outcome`; one case shows the "
+                    "pieces, never a calibration. After a record exists, the case's stages are closed.",
+        inputSchema={"type": "object", "properties": {
+            "case_id": {"type": "string"},
+            "by": {"type": "string", "description": "The decision owner's name."},
+            "planned": {"type": "string", "description": "What was planned."},
+            "happened": {"type": "string", "description": "What happened."},
+            "learned": {"type": "string", "description": "What was learned."},
+            "next_step": {"type": "string", "description": "The next step."},
+            "outcome": {"type": "string", "enum": list(get_args(ForecastOutcome)),
+                        "description": "Against the forecast: did the recommended option / least-disproved hypothesis "
+                                       "hold? 'not_observable' when it cannot be seen (it is then not scored)."},
+            "failed_stage": {"type": "string", "enum": list(get_args(FailedStage)),
+                             "description": "Post-mortem: which stage failed, or 'none'."},
+            "held_on": {"type": "string", "description": "YYYY-MM-DD, the day the review was held (default: today)."},
+            "assumption_failures": {"type": "array", "items": {"type": "string"},
+                                    "description": "Ids (A1, …) of the case's assumptions that failed."},
+            "execution_friction": {"type": "string"},
+            "decision_velocity_days": {"type": "integer", "minimum": 0},
+            "kpi_deltas": {"type": "object", "additionalProperties": {"type": "number"}},
+        }, "required": ["case_id", "by", "planned", "happened", "learned", "next_step", "outcome", "failed_stage"]},
+    ),
+    Tool(
+        name="vis-lesson",
+        description="Lessons (stage 10). action 'propose': add a PROPOSED lesson against a case that has an "
+                    "after-action (code fills the receipt hash; `applies_to` defaults to the case's tags). "
+                    "action 'accept': only the decision owner of the lesson's case; only then does it enter the "
+                    "versioned, content-hashed lessons pack that the next vis-start loads. action 'list': the pack "
+                    "and the proposals waiting. A lesson never moves a threshold: a 'threshold_proposal' is stored "
+                    "for the owner's amendment and is never applied by code.",
+        inputSchema={"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["propose", "accept", "list"]},
+            "case_id": {"type": "string", "description": "propose: the case the lesson comes from."},
+            "lesson_id": {"type": "string", "description": "accept: the lesson to accept. propose: optional own id "
+                                                           "(default L1, L2, …)."},
+            "by": {"type": "string", "description": "propose: who proposes. accept: the decision owner."},
+            "stage": {"type": "string", "enum": list(get_args(Stage)),
+                      "description": "propose: the pipeline stage the lesson speaks to."},
+            "kind": {"type": "string", "enum": ["check", "warning", "threshold_proposal"],
+                     "description": "propose: what to do differently — a check, a warning, or a threshold proposal."},
+            "text": {"type": "string", "description": "propose: the lesson."},
+            "applies_to": {"type": "array", "items": {"type": "string"},
+                           "description": "propose: domain tags it applies to; '*' for every case."},
+        }, "required": ["action"]},
     ),
 ]
 
@@ -295,7 +350,8 @@ async def vis_call(name: str, args: Dict[str, Any]) -> str:
             raise ValueError("no staff model: pass staff_model or set defaults.staff_model in config.yaml")
         record = vis_case.start_case(STORE, args["charter"], vis_case.model_family(_model(staff_id)),
                                      by=args["by"], role=args["role"], family=args["family"])
-        return vis_case.summary(record)
+        loaded = vis_case.loaded_lessons_text(STORE, record)
+        return vis_case.summary(record) + ("\n\n" + loaded if loaded else "")
     if name == "vis-step":
         case_id, stage = args["case_id"], args["stage"]
         if args.get("draft_with") or (stage == "red_team" and "payload" not in args):
@@ -320,9 +376,30 @@ async def vis_call(name: str, args: Dict[str, Any]) -> str:
         return page + f"\n_Saved in the private case folder as {path.name}._"
     if name == "vis-show":
         if args.get("case_id"):
-            return vis_case.summary(STORE.load(args["case_id"]))
-        cases = STORE.list()
-        return "\n".join(f"- {c}" for c in cases) or "(no cases yet)"
+            return vis_case.show_case(STORE, args["case_id"])
+        return vis_case.list_cases(STORE)
+    if name == "vis-aar":
+        fields = {k: v for k, v in args.items() if k not in ("case_id", "by")}
+        if "outcome" in fields:
+            fields["forecast_outcome"] = fields.pop("outcome")
+        vis_case.after_action_case(STORE, args["case_id"], by=args["by"], fields=fields)
+        return ("After-action recorded as a new record; the receipt, the brief and the decision are unchanged.\n\n"
+                + vis_case.show_case(STORE, args["case_id"]))
+    if name == "vis-lesson":
+        action = args["action"]
+        if action == "propose":
+            lesson = vis_case.propose_lesson(
+                STORE, args["case_id"], by=args["by"], stage=args["stage"], kind=args["kind"], text=args["text"],
+                applies_to=args.get("applies_to"), lesson_id=args.get("lesson_id"))
+            return (f"Lesson {lesson.id} proposed (PROPOSED). It enters the pack only when the decision owner "
+                    "accepts it.\n\n" + vis_case.lessons_overview(STORE))
+        if action == "accept":
+            lesson, pack = vis_case.accept_proposed_lesson(STORE, args["lesson_id"], by=args["by"])
+            return (f"Lesson {lesson.id} accepted by {lesson.accepted_by}; the pack is now version {pack.version}. "
+                    "The next vis-start loads it.\n\n" + vis_case.lessons_overview(STORE))
+        if action == "list":
+            return vis_case.lessons_overview(STORE)
+        raise ValueError("action is one of propose, accept, list")
     raise ValueError(f"unknown tool {name}")
 
 

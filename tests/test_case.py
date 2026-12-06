@@ -174,10 +174,9 @@ def test_lessons_reach_the_prompt(store):
     receipt_hash = "a" * 64
     lesson = core.accept_lesson(
         core.Lesson(id="L1", source_receipt_hash=receipt_hash, stage="occam", applies_to=["courses"],
-                    kind="check", text="Count strangers, not alumni."), OWNER, T0)
-    pack = core.add_to_pack(core.LessonsPack(), [lesson])
-    store.root.mkdir(parents=True, exist_ok=True)
-    (store.root / "lessons_pack.json").write_text(pack.model_dump_json(), encoding="utf-8")
+                    kind="check", text="Count strangers, not alumni.", proposed_by=OWNER, proposed_at=T0),
+        OWNER, T0, OWNER)
+    store.save_lessons_pack(core.add_to_pack(core.LessonsPack(), [lesson]))
     record = start(store)
     assert record.case.lessons_loaded == ["L1"] and record.case.lessons_pack_hash
     seen = {}
@@ -201,7 +200,7 @@ def test_server_lists_the_vis_tools():
     import server
     names = {t.name for t in run(server.list_tools())}
     assert {"ask-all", "list-models", "vis-start", "vis-step", "vis-gate", "vis-decide", "vis-brief",
-            "vis-show"} <= names
+            "vis-show", "vis-aar", "vis-lesson"} <= names
 
 
 # ----------------------------------------------------------------------------- drafting robustness (live run, 11 Nov)

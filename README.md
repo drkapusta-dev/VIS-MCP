@@ -26,8 +26,11 @@ Gate (GO / LEARN / STOP) → Decision Brief + DecisionReceipt → After action �
   low confidence, an unresolved item that could flip the leader) block GO on an irreversible decision and
   are shown as warnings on a reversible one.
 - **Evidence weights:** one high-reliability item weighs as much as three low ones (H 3 · M 2 · L 1).
-- **After action:** every brief carries its review date; accepted lessons form a versioned pack that the
-  next decision loads. Lessons add checks and warnings; they never move a threshold.
+- **After action:** every brief carries its review date. The decision owner records what happened as a new
+  record that cites the receipt hash (the receipt, brief and decision are never edited); code computes the
+  forecast accuracy and the lateness; the owner names which stage failed from a closed list. Accepted lessons
+  form a versioned, content-hashed pack that the next decision loads. Lessons add checks and warnings; they
+  never move a threshold — a threshold proposal is stored for the owner's amendment and code never applies it.
 
 ## What exists today
 | Part | State |
@@ -36,7 +39,10 @@ Gate (GO / LEARN / STOP) → Decision Brief + DecisionReceipt → After action �
 | `vis_schemas.py` — typed objects of every stage | built, tested |
 | `vis_core.py` — Occam order, blinding, ACH scoring and its four diagnostics, gates, reversibility bar, brief, receipt hash, lessons pack | built, tested, no model calls |
 | `vis_case.py` + MCP tools `vis-start`, `vis-step`, `vis-gate`, `vis-decide`, `vis-brief`, `vis-show` — **Quick VIS** over a private case file | built, tested (models faked in tests) |
+| MCP tool `vis-aar` — the decision owner records the outcome of a briefed decision (planned · happened · learned · next step · outcome against the forecast · failed stage); forecast accuracy (Brier) in `vis_core.py` | built, tested, no model call |
+| MCP tool `vis-lesson` — propose, owner-only accept, list; the accepted lessons pack (JSONL, versioned, content-hashed) that `vis-start` loads | built, tested, no model call |
 | Standard and Red Team modes over MCP (evidence register, blinded matrices) | **not yet** (core exists) |
+| Rejecting or withdrawing a proposed lesson; amending a threshold | **not yet** — a proposal stays PROPOSED; amendments are the owner's, outside the code |
 | A dedicated staff-voice provider | **not yet** — the staff is the configured `defaults.staff_model`, marked as such |
 | Emitting the receipt to an evidence backend | dormant seam (`emit_to_sink` is a no-op) |
 
@@ -61,8 +67,8 @@ No certification, compliance, or finality claims in code, docs, tests, or commit
 VIS-MCP/
 ├── server.py             # MCP server (ask-all, list-models, vis-* tools; evidence-seam emit, dormant)
 ├── vis_schemas.py        # Pydantic single source of truth (every stage + DecisionReceipt + canonical_json)
-├── vis_core.py           # the pure-code pipeline core: ordering, blinding, scoring, gates, receipt, lessons
-├── vis_case.py           # the case store and stage handlers (submit or draft, gate, decide, brief)
+├── vis_core.py           # the pure-code pipeline core: ordering, blinding, scoring, gates, receipt, forecast accuracy, lessons
+├── vis_case.py           # the case store and handlers (submit or draft, gate, decide, brief, after action, lessons)
 ├── config.yaml           # env-only keys; model list; fail-closed
 ├── personas/             # stage personas (to come with the pipeline tools)
 ├── docs/EVIDENCE_SEAM.md # the reference-dict contract VIS emits (data boundary, not a code import)
@@ -79,9 +85,36 @@ VIS-MCP/
 3. `vis-gate` — pure code: the allowed GO / LEARN / STOP, the confidence against its bar, failures and warnings.
 4. `vis-decide` — the decision owner's call; anything other than the recommendation is recorded as an override.
 5. `vis-brief` — the one-page brief and the `DecisionReceipt`, with the after-action review date.
+6. `vis-aar` — after the review date (or before it), the decision owner records the outcome. See below.
+7. `vis-lesson` — propose lessons from the review; the decision owner accepts them into the pack.
+
+`vis-show` shows a case with where its after-action stands (due, overdue, recorded, late) and what is next; without
+a case id it lists every case the same way.
 
 Cases live in a private local folder: `VIS_CASES_DIR` (default `~/.vis/cases`, created 0700, files 0600), never in
-this repo. The lessons pack is `lessons_pack.json` in the same folder.
+this repo. The lessons pack (`lessons_pack.jsonl`) and the lessons proposed so far (`lessons_proposed.jsonl`) are in
+the same folder.
+
+## After action and lessons
+`vis-aar` works on a case that has a brief and a receipt and a recorded decision, and only for the decision owner
+(`by` must be the owner, as for `vis-decide`).
+- **A new record, never an edit.** It cites the receipt hash and is stored in the case file beside the receipt, brief
+  and decision, which it never changes. Records only add; the latest stands and earlier ones are kept. Once one
+  exists the case's stages are closed (the receipt it cites cannot change); a new decision is a new case.
+- **Late is shown, not refused.** Recording after the brief's review date is allowed; code computes the days late
+  from its own clock.
+- **Forecast accuracy** is computed in code from the confidence stored in the brief and the outcome the owner records
+  (`held`, `did_not_hold`, or `not_observable`, which is not scored): the Brier score with every step shown. One case
+  shows its pieces and nothing more; from two cases a mean score is shown, still never as a calibration.
+- **Post-mortem:** the owner picks the failed stage from a closed list: `frame`, `hypotheses`, `evidence`,
+  `estimate`, `red_team`, `gate`, `none`.
+- **Lessons:** `vis-lesson propose` adds a PROPOSED lesson against a reviewed case (id, source receipt hash filled by
+  code, pipeline stage, the tags it applies to, and a check, a warning or a threshold proposal). `accept` is the
+  decision owner's only; only then does the lesson enter the pack, as a new version. The next `vis-start` loads the
+  lessons whose tags match, records the pack hash and the lesson ids in the case and its receipt, and shows them.
+  A pack file that does not match its recorded hash is refused, never half-loaded.
+- **A lesson never moves a threshold.** A `threshold_proposal` is carried and shown as a proposal for the owner's
+  amendment; no code reads a lesson when it gates.
 
 ## Tests
 ```
