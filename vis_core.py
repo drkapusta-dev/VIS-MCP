@@ -29,6 +29,7 @@ from vis_schemas import (
     AfterAction,
     Assumption,
     Blinding,
+    BriefOccam,
     BriefProse,
     CaseFile,
     Cell,
@@ -50,6 +51,7 @@ from vis_schemas import (
     LessonsPack,
     Level,
     Mode,
+    OccamAnswer,
     ProbabilityEstimate,
     Recommendation,
     RedTeamReport,
@@ -113,6 +115,29 @@ def check_hypotheses(hypotheses: Sequence[Hypothesis], mode: Mode) -> List[str]:
         failures.append("hypotheses: no minimal-change / do-nothing / delay option (§4, H4)")
     if mode == "standard" and "preferred" not in kinds:
         failures.append("hypotheses: no current / preferred option (§4, H1)")
+    return failures
+
+
+def check_occam(occam: Optional[OccamAnswer], hypotheses: Sequence[Hypothesis],
+                leader: Optional[str] = None) -> List[str]:
+    """The brief opens with the simplest hypothesis that stands. Simpler ones are passed over with a reason."""
+    if occam is None:
+        return ["occam: the brief opens with the simplest answer that may be enough (stage 'occam')"]
+    by_id = {h.id: h for h in hypotheses}
+    if occam.hypothesis not in by_id:
+        return [f"occam: {occam.hypothesis} is not one of the hypotheses"]
+    failures: List[str] = []
+    count = len(by_id[occam.hypothesis].assumptions)
+    simpler = [h.id for h in occam_order(hypotheses) if len(h.assumptions) < count]
+    missing = [i for i in simpler if i not in occam.passed_over]
+    if missing:
+        failures.append(f"occam: {', '.join(missing)} needs fewer assumptions than {occam.hypothesis}; "
+                        "say in passed_over why it is not enough")
+    unknown = sorted(i for i in occam.passed_over if i not in by_id or i == occam.hypothesis)
+    if unknown:
+        failures.append(f"occam: passed_over names {', '.join(unknown)}, which is not another hypothesis")
+    if leader is not None and occam.hypothesis != leader:
+        failures.append(f"occam: it stands on {occam.hypothesis}, but the least-disproved hypothesis is {leader}")
     return failures
 
 
@@ -583,8 +608,13 @@ def assemble_brief(case: CaseFile, diagnostics: Optional[Diagnostics], gate: Gat
         )
     if charter.mode == "standard" and not prose.least_disproved_reason.strip():
         raise ValueError("a Standard VIS brief says why the leader is the least disproved (§19.5)")
+    occam_failures = check_occam(case.occam, case.hypotheses, diagnostics.leader if diagnostics else None)
+    if occam_failures:
+        raise ValueError("; ".join(occam_failures))
+    occam = BriefOccam(**case.occam.model_dump(),
+                       order=[f"{h.id} ({len(h.assumptions)})" for h in occam_order(case.hypotheses)])
     return DecisionBrief(
-        case_id=charter.case_id, mode=charter.mode, intent=charter.intent.statement,
+        case_id=charter.case_id, mode=charter.mode, occam=occam, intent=charter.intent.statement,
         question=charter.question.text(),
         key_facts=[s for s in charter.statements if s.label == "fact"],
         hypotheses=statuses, least_disproved=diagnostics.leader if diagnostics else None,
@@ -599,8 +629,18 @@ def assemble_brief(case: CaseFile, diagnostics: Optional[Diagnostics], gate: Gat
 
 def render_brief(brief: DecisionBrief) -> str:
     """The one-page brief as Markdown (§19 order)."""
-    lines = [
-        f"# VIS Decision Brief — {brief.case_id} ({brief.mode})", "",
+    lines = [f"# VIS Decision Brief — {brief.case_id} ({brief.mode})", ""]
+    if brief.occam is not None:
+        o = brief.occam
+        lines += [
+            "## Occam — the simplest thing that may be enough", "",
+            f"**{o.answer}**", "",
+            f"- **Holds if:** {o.holds_if}",
+            f"- **Not enough if:** {o.not_enough_if.rstrip('. ')}. Then read on.",
+            f"- **Fewest assumptions first:** {', '.join(o.order)}; this is {o.hypothesis}."
+            + "".join(f" {i} is passed over: {why.rstrip('. ')}." for i, why in o.passed_over.items()), "",
+        ]
+    lines += [
         f"_{brief.assessment}_", "",
         f"1. **Commander's intent:** {brief.intent}",
         f"2. **Decision question:** {brief.question}",
@@ -639,6 +679,7 @@ def issue_receipt(case: CaseFile, diagnostics: Optional[Diagnostics], gate: Gate
     hashes = {
         "charter": content_hash(case.charter),
         "hypotheses": content_hash(case.hypotheses),
+        "occam": content_hash(case.occam),
         "evidence": content_hash(case.evidence),
         "blinding": content_hash(case.blinding),
         "matrices": content_hash(case.matrices),

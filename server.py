@@ -230,7 +230,8 @@ VIS_TOOLS = [
         name="vis-step",
         description="Fill one stage of a case. Either hand in `payload` (with by/role/family), or set `draft_with` "
                     "to model ids and VIS asks those models, validates their JSON and stores it marked with who "
-                    "answered. Stages: hypotheses, hypotheses_add, assumptions, estimate, red_team, evidence, "
+                    "answered. Stages: hypotheses, hypotheses_add, occam (what the brief opens with: hypothesis, "
+                    "answer ≤ 2 sentences, holds_if, not_enough_if, passed_over {simpler id: why not enough}), assumptions, estimate, red_team, evidence, "
                     "human_hand (the decision owner only), prose (the brief's text). Returns the stage's checks.",
         inputSchema={"type": "object", "properties": {
             "case_id": {"type": "string"},
