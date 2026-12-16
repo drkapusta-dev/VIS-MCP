@@ -50,6 +50,7 @@ from vis_schemas import (
     LessonsPack,
     LogEntry,
     ModelConfig,
+    OccamAnswer,
     ProbabilityEstimate,
     RedTeamReport,
     Recommendation,
@@ -59,9 +60,9 @@ from vis_schemas import (
 
 Ask = Callable[[ModelConfig, str, str], Awaitable[str]]
 
-STAGES = ("hypotheses", "hypotheses_add", "assumptions", "evidence", "blinding", "matrix",
+STAGES = ("hypotheses", "hypotheses_add", "occam", "assumptions", "evidence", "blinding", "matrix",
           "estimate", "red_team", "human_hand", "prose")
-DRAFTABLE = ("hypotheses", "hypotheses_add", "assumptions", "matrix", "estimate", "red_team", "prose")
+DRAFTABLE = ("hypotheses", "hypotheses_add", "occam", "assumptions", "matrix", "estimate", "red_team", "prose")
 PERSONAS_DIR = Path(__file__).parent / "personas"
 _SAFE_ID = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")
 _RESERVED = {"lessons_pack", "lessons_proposed"}
@@ -207,7 +208,7 @@ class MatrixDraft(Strict):
 
 
 _DRAFT_TARGET = {
-    "hypotheses": Hypotheses, "hypotheses_add": Hypotheses, "assumptions": Assumptions,
+    "hypotheses": Hypotheses, "hypotheses_add": Hypotheses, "occam": OccamAnswer, "assumptions": Assumptions,
     "matrix": MatrixDraft, "estimate": EstimateDraft, "red_team": RedTeamDraft, "prose": BriefProse,
 }
 
@@ -228,7 +229,7 @@ def _closed(record: CaseRecord) -> None:
 
 
 def _invalidate(record: CaseRecord, stage: str) -> Dict[str, Any]:
-    if stage == "prose":
+    if stage in ("prose", "occam"):            # text of the brief; the gate does not rest on it
         return {"brief": None, "receipt": None}
     return {"diagnostics": None, "gate": None, "decision": None, "brief": None, "receipt": None}
 
@@ -310,6 +311,11 @@ def submit_stage(store: CaseStore, case_id: str, stage: str, payload: Any, by: s
         # Changing hypotheses invalidates any prior blinding and blinded matrices.
         case = case.model_copy(update={"hypotheses": hyps, "blinding": None, "matrices": []})
         feedback = core.check_hypotheses(hyps, case.charter.mode)
+    elif stage == "occam":
+        answer = OccamAnswer.model_validate(payload)
+        case = case.model_copy(update={"occam": answer})
+        feedback = core.check_occam(answer, case.hypotheses,
+                                    record.diagnostics.leader if record.diagnostics else None)
     elif stage == "assumptions":
         items = Assumptions.model_validate(_items(payload)).items
         case = case.model_copy(update={"assumptions": items})
@@ -380,6 +386,14 @@ _STAGE_RULES = {
         "'alternative'), each with assumptions, one probe variable and a kill test. Continue the ids after the "
         "existing ones."
     ),
+    "occam": (
+        "Most readers want a simple solution, so the brief opens with one. Take the simplest hypothesis (fewest "
+        "assumptions) that really answers the question and write: hypothesis (its id), answer (what to do, in plain "
+        "words, at most two sentences), holds_if (the one assumption it rests on), not_enough_if (when the reader "
+        "needs the rest of the brief), passed_over (for EVERY hypothesis with fewer assumptions: its id and why it "
+        "is not enough). Doing nothing usually has the fewest assumptions; choose it only when it truly serves the "
+        "intent. If a least-disproved hypothesis is named, stand on that one."
+    ),
     "assumptions": (
         "List the key hidden assumptions behind the preferred option — at least 3 for Standard VIS; for Quick VIS "
         "at least the biggest one; more is welcome. Mark as critical the 1–2 that would damage the recommendation "
@@ -430,6 +444,8 @@ def _context(record: CaseRecord, lessons: Sequence[Lesson]) -> str:
                      + (", critical" if a.critical else "") + ")")
     for e in case.evidence:
         lines.append(f"{e.id} {e.statement} (reliability {e.reliability}, channel {e.channel})")
+    if record.diagnostics is not None:
+        lines.append(f"Least-disproved hypothesis (code): {record.diagnostics.leader}")
     if record.gate is not None:
         g = record.gate
         lines.append(f"Gate (code): {g.recommendation}, confidence {g.confidence} % against the {g.bar} % bar; "
@@ -835,6 +851,8 @@ def next_steps(record: CaseRecord, today: Optional[date] = None,
     todo: List[str] = []
     if len(case.hypotheses) < core.HYPOTHESES_MIN:
         todo.append("hypotheses (3–6, with a minimal-change option)")
+    if case.occam is None and record.brief is None:
+        todo.append("occam (the simplest answer that may be enough; the brief opens with it)")
     if not any(a.critical for a in case.assumptions):
         todo.append("assumptions (at least the biggest one, marked critical, with its kill indicator)")
     if not any(e.role in ("staff", "human") for e in case.estimates):

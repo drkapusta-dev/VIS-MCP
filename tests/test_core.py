@@ -9,10 +9,30 @@ from pydantic import ValidationError
 
 import vis_core as core
 from vis_schemas import (
-    AfterAction, Assumption, BiasFlag, BriefProse, CaseFile, Charter, DecisionQuestion,
-    Evidence, FailureScenario, HumanHand, Hypothesis, Intent, KillIndicator, KillTest,
-    Lesson, LessonsPack, NextAction, ProbabilityEstimate, RedTeamReport, Roles,
-    ScorerMatrix, Statement, content_hash,
+    AfterAction,
+    Assumption,
+    BiasFlag,
+    BriefProse,
+    CaseFile,
+    Charter,
+    content_hash,
+    DecisionQuestion,
+    Evidence,
+    FailureScenario,
+    HumanHand,
+    Hypothesis,
+    Intent,
+    KillIndicator,
+    KillTest,
+    Lesson,
+    LessonsPack,
+    NextAction,
+    OccamAnswer,
+    ProbabilityEstimate,
+    RedTeamReport,
+    Roles,
+    ScorerMatrix,
+    Statement,
 )
 
 T0 = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
@@ -127,13 +147,19 @@ def estimates(staff=78, reds=((72, "anthropic"), (75, "openai")), human=None):
     return out
 
 
+def occam(hypothesis="H2", passed_over=None):
+    return OccamAnswer(hypothesis=hypothesis, answer="Sell a small paid pilot first.",
+                       holds_if="the pilot predicts demand", not_enough_if="only friends sign up",
+                       passed_over={"H3": "waiting tells us nothing"} if passed_over is None else passed_over)
+
+
 def case(reversibility="reversible", staff_cells=TRUE, red_cells=(TRUE, TRUE), ev=None, hyps=None,
          asm=None, rt=None, est=None, hand=None, seed=7):
     hs = hyps or hypotheses()
     b = core.make_blinding([h.id for h in hs], seed)
     mats = [blinded(staff_cells, b, "staff", "qwen", "staff")]
     mats += [blinded(c, b, f"red-{f}", f, "red_team") for c, f in zip(red_cells, ("anthropic", "openai"))]
-    return CaseFile(charter=charter(reversibility), staff_family="qwen", hypotheses=hs,
+    return CaseFile(charter=charter(reversibility), staff_family="qwen", hypotheses=hs, occam=occam(),
                     evidence=ev or evidence(), blinding=b, matrices=mats,
                     assumptions=asm or assumptions(), red_team=rt or red_team(),
                     estimates=est or estimates(), human_hand=hand)
@@ -404,12 +430,55 @@ def test_receipt_hash_is_stable_and_detects_tampering():
         core.to_reference(r1, schema_id="", schema_version="1")
 
 
+# ----------------------------------------------------------------------------- the brief opens with Occam
+
+
+def test_the_brief_opens_with_the_simplest_answer():
+    c = case()
+    diag, gate = core.run_gate(c)
+    page = core.render_brief(core.assemble_brief(c, diag, gate, prose(), aar_date=date(2027, 2, 15)))
+    assert page.index("Sell a small paid pilot first.") < page.index("VIS assesses") < page.index("1. **Commander's intent")
+    assert "**Holds if:** the pilot predicts demand" in page
+    assert "**Not enough if:** only friends sign up. Then read on." in page
+    assert "H3 is passed over: waiting tells us nothing." in page
+
+
+def test_no_brief_without_the_occam_answer():
+    c = case().model_copy(update={"occam": None})
+    diag, gate = core.run_gate(c)
+    with pytest.raises(ValueError, match="opens with the simplest answer"):
+        core.assemble_brief(c, diag, gate, prose(), aar_date=date(2027, 2, 15))
+
+
+def test_simplest_is_checked_not_claimed():
+    hs = hypotheses()
+    assert core.check_occam(occam(), hs, leader="H2") == []
+    assert "H3 needs fewer assumptions than H2" in core.check_occam(occam(passed_over={}), hs)[0]
+    assert core.check_occam(occam("H3", {}), hs) == []                         # nothing is simpler than H3
+    assert "least-disproved hypothesis is H2" in core.check_occam(occam("H3", {}), hs, leader="H2")[0]
+    assert "not one of the hypotheses" in core.check_occam(occam("H9"), hs)[0]
+    assert "H8" in core.check_occam(occam(passed_over={"H3": "no", "H8": "no"}), hs)[0]
+    with pytest.raises(ValidationError, match="at most two sentences"):
+        OccamAnswer(hypothesis="H2", answer="Do this. Then this. Then that.", holds_if="a", not_enough_if="b")
+
+
+def test_a_brief_issued_before_the_occam_opening_keeps_its_hash():
+    c = case()
+    diag, gate = core.run_gate(c)
+    old = core.assemble_brief(c, diag, gate, prose(), aar_date=date(2027, 2, 15)).model_copy(update={"occam": None})
+    stored = old.model_dump(mode="json")
+    assert "occam" not in stored                                              # the bytes it was hashed over
+    again = type(old).model_validate(stored)
+    assert again.occam is None and content_hash(again) == content_hash(stored)
+    assert "Occam" not in core.render_brief(again)
+
+
 # ----------------------------------------------------------------------------- quick mode
 
 
 def test_quick_vis_reversible_only_and_without_matrix():
     hs = hypotheses()[1:]                                    # H2, H3, H4
-    c = CaseFile(charter=charter(mode="quick"), staff_family="qwen", hypotheses=hs,
+    c = CaseFile(charter=charter(mode="quick"), staff_family="qwen", hypotheses=hs, occam=occam(),
                  assumptions=assumptions()[:1], estimates=estimates(75, ()))
     diag, gate = core.run_gate(c)
     assert diag is None and gate.recommendation == "GO" and gate.label == "L"

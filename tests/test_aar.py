@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 import vis_case
 import vis_core as core
-from test_case import HYPOTHESES, OWNER, PROSE, STAFF, charter, fake_ask, T0
+from test_case import HYPOTHESES, OCCAM, OWNER, PROSE, STAFF, charter, fake_ask, T0
 from vis_schemas import _FORBIDDEN_WORDING, AfterAction, Lesson, LessonsPack, content_hash
 
 RECORDED = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)      # 17 days after the review date below
@@ -36,7 +36,7 @@ def briefed(store, case_id="aar-001", tags=("courses",), aar_date=REVIEW_DATE, d
     ch = charter(case_id)
     ch["tags"] = list(tags)
     vis_case.start_case(store, ch, staff_family="qwen", by="Recommender", role="human", family="human", now=T0)
-    for stage, payload in (("hypotheses", HYPOTHESES), ("assumptions", ASSUMPTIONS), ("estimate", percent),
+    for stage, payload in (("hypotheses", HYPOTHESES), ("occam", OCCAM), ("assumptions", ASSUMPTIONS), ("estimate", percent),
                            ("prose", PROSE)):
         vis_case.submit_stage(store, case_id, stage, payload, by="Recommender", role="human", family="human",
                               now=T0)
@@ -60,7 +60,7 @@ def test_refused_without_a_brief_and_receipt(store):
     vis_case.start_case(store, ch, staff_family="qwen", by="R", role="human", family="human", now=T0)
     with pytest.raises(ValueError, match="no brief and receipt"):
         vis_case.after_action_case(store, "early-001", by=OWNER, fields=dict(AAR), now=RECORDED)
-    for stage, payload in (("hypotheses", HYPOTHESES), ("assumptions", ASSUMPTIONS), ("estimate", 76)):
+    for stage, payload in (("hypotheses", HYPOTHESES), ("occam", OCCAM), ("assumptions", ASSUMPTIONS), ("estimate", 76)):
         vis_case.submit_stage(store, "early-001", stage, payload, by="R", role="human", family="human", now=T0)
     vis_case.gate_case(store, "early-001", now=T0)                    # a gate, still no brief
     with pytest.raises(ValueError, match="no brief and receipt"):
@@ -598,6 +598,7 @@ def test_the_tools_work_end_to_end_with_no_model_call(tmp_path, monkeypatch):
     ch = charter("srv-001") | {"tags": ["courses"]}
     assert call("vis-start", charter=ch, **who).startswith("# srv-001")
     call("vis-step", case_id="srv-001", stage="hypotheses", payload=HYPOTHESES, **who)
+    call("vis-step", case_id="srv-001", stage="occam", payload=OCCAM, **who)
     call("vis-step", case_id="srv-001", stage="assumptions", payload=ASSUMPTIONS, **who)
     call("vis-step", case_id="srv-001", stage="estimate", payload=76, **who)
     call("vis-step", case_id="srv-001", stage="prose", payload=PROSE, **who)

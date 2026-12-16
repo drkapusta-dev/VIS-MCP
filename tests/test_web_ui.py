@@ -6,7 +6,7 @@ import vis_case
 import web_ui
 from starlette.testclient import TestClient
 
-from test_mcp_stdio import OWNER, RECOMMENDER, _assumptions, _charter, _estimate, _evidence, _hypotheses, _prose, _red_team
+from test_mcp_stdio import OWNER, RECOMMENDER, _assumptions, _charter, _estimate, _evidence, _hypotheses, _occam, _prose, _red_team
 
 
 def test_web_ui_security_headers_and_full_case_flow(tmp_path, monkeypatch):
@@ -30,6 +30,7 @@ def test_web_ui_security_headers_and_full_case_flow(tmp_path, monkeypatch):
 
     for stage, payload in (
         ("hypotheses", _hypotheses()),
+        ("occam", _occam()),
         ("assumptions", _assumptions()),
         ("evidence", _evidence()),
         ("estimate", _estimate(78)),

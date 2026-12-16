@@ -581,6 +581,8 @@ _PAGE_HTML = r"""<!DOCTYPE html>
       api(`/api/cases/${ch.case_id}/step`, { method: "POST", body: JSON.stringify({ stage: "red_team", draft_with: rtIds, draft_role: "red_team" }) })), closed || !rtIds.length);
     addBtn("Human Hand (" + owner + ")", "", () => runAction("Human hand", () =>
       api(`/api/cases/${ch.case_id}/step`, { method: "POST", body: JSON.stringify({ stage: "human_hand", payload: { note: "owner confirmed" }, by: owner, role: "human", family: "human" }) })), closed);
+    addBtn("Draft Occam (Staff)", "", () => runAction("Draft Occam", () =>
+      api(`/api/cases/${ch.case_id}/step`, { method: "POST", body: JSON.stringify({ stage: "occam", draft_with: [staffId], draft_role: "staff" }) })), closed);
     addBtn("Draft Prose (Staff)", "", () => runAction("Draft prose", () =>
       api(`/api/cases/${ch.case_id}/step`, { method: "POST", body: JSON.stringify({ stage: "prose", draft_with: [staffId], draft_role: "staff" }) })), closed);
     addBtn("Run Gate", "primary", () => runAction("Run gate", () =>
