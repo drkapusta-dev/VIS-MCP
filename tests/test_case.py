@@ -57,6 +57,10 @@ PROSE = {"main_risks": ["friends-only demand"], "recommendation_reason": "a chea
          "ooda_trigger": "reassess when sign-ups stall", "least_disproved_reason": ""}
 
 
+OCCAM = {"hypothesis": "H2", "answer": "Sell a small paid pilot first.", "holds_if": "The pilot predicts demand.",
+         "not_enough_if": "Only friends sign up.", "passed_over": {"H3": "Waiting tells us nothing about demand."}}
+
+
 async def fake_ask(model, system, user):
     if model.id == "broken":
         return "I think the plan is fine."
@@ -66,6 +70,8 @@ async def fake_ask(model, system, user):
         return json.dumps({"percent": 76, "reason": "a pilot is cheap and reversible"})
     if "Assume the preferred option failed badly" in system:
         return "Here is my answer: " + json.dumps(RED)
+    if "the brief opens with one" in system:
+        return json.dumps(OCCAM)
     if "Write the brief's prose fields only" in system:
         return json.dumps(PROSE)
     raise AssertionError("unexpected prompt")
@@ -112,6 +118,7 @@ def test_quick_vis_end_to_end(store):
 
     record = vis_case.decide_case(store, "quick-001", "GO", by=OWNER, reason="agree", now=T0)
     assert record.decision.override is False
+    assert run(vis_case.draft_stage(store, "quick-001", "occam", [STAFF], "staff", fake_ask, now=T0)) == ["qwen: stored"]
     run(vis_case.draft_stage(store, "quick-001", "prose", [STAFF], "staff", fake_ask, now=T0))
     record, page, path = vis_case.brief_case(store, "quick-001", date(2026, 11, 20), now=T0)
     assert core.verify_receipt(record.receipt) and record.receipt.decision.choice == "GO"

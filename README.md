@@ -15,6 +15,10 @@ Gate (GO / LEARN / STOP) → Decision Brief + DecisionReceipt → After action �
 - **Occam generates, ACH eliminates.** Hypotheses are ordered simplest-first (fewest explicit assumptions)
   in code; they die by inconsistent evidence. The least-disproved hypothesis leads, never the most
   supported one; a tie goes to the simpler hypothesis.
+- **The brief opens with Occam.** Most readers want a simple solution, so the first thing they read is the simplest
+  answer that may be enough, the one assumption it rests on and when it is not enough; whoever needs no more stops
+  there. Code checks "simplest": every hypothesis with fewer assumptions must be passed over with a reason, and in
+  Standard VIS the answer stands on the least-disproved hypothesis. Without it there is no brief.
 - **Blinding** is a deterministic, seeded, recorded permutation of hypothesis labels; scorers never see
   which option is preferred. Re-attachment to true labels is pure code.
 - **Decisions are taken in the 70–100 % confidence range: 70 is the minimum, more is better.** The
@@ -79,7 +83,7 @@ VIS-MCP/
 ## Quick VIS over MCP
 1. `vis-start` — the charter (intent, question, roles, deadline, reversibility set by the decision owner). Loads the
    lessons pack. Quick VIS is for reversible decisions only.
-2. `vis-step` — `hypotheses`, `assumptions`, `estimate`, optionally `red_team`, then `prose`. Hand a stage in
+2. `vis-step` — `hypotheses`, `occam`, `assumptions`, `estimate`, optionally `red_team`, then `prose`. Hand a stage in
    (`payload` + `by` / `role` / `family`) or let models draft it (`draft_with`); a draft is stored only if it
    validates, and code stamps who answered. A model's draft is never `human`.
 3. `vis-gate` — pure code: the allowed GO / LEARN / STOP, the confidence against its bar, failures and warnings.

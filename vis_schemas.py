@@ -19,7 +19,7 @@ import json
 from datetime import date, datetime
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 Provider = Literal["openrouter", "xai", "anthropic", "google"]
 
@@ -287,6 +287,29 @@ class Hypothesis(Strict):
         return _single_variable(v)
 
 
+class OccamAnswer(Strict):
+    """What the brief opens with: the simplest thing that may be enough, and when it is not.
+
+    It stands on one hypothesis. Every hypothesis with fewer assumptions is passed over with a reason,
+    so "simplest" is checked by code and never just claimed.
+    """
+    hypothesis: str = Field(min_length=1)
+    answer: str = Field(min_length=1)          # what to do, at most two sentences
+    holds_if: str = Field(min_length=1)        # the one assumption it rests on
+    not_enough_if: str = Field(min_length=1)   # when the reader needs the rest of the brief
+    passed_over: Dict[str, str] = Field(default_factory=dict)   # simpler hypothesis id -> why it is not enough
+
+    @model_validator(mode="after")
+    def _rules(self) -> "OccamAnswer":
+        if sentence_count(self.answer) > 2:
+            raise ValueError("the Occam answer is at most two sentences")
+        for text in [self.answer, self.holds_if, self.not_enough_if, *self.passed_over.values()]:
+            if not text.strip():
+                raise ValueError("the Occam answer has no empty part")
+            _no_forbidden_wording(text)
+        return self
+
+
 # =============================================================================
 # Stage 3 — Evidence (§6; paper §7.3 provenance rule, §8.3 independence)
 # =============================================================================
@@ -507,9 +530,15 @@ class HypothesisStatus(Strict):
     status: Literal["leader", "contradicted", "open"]
 
 
+class BriefOccam(OccamAnswer):
+    """The Occam answer as the brief shows it; code adds the order it was checked against."""
+    order: List[str] = Field(min_length=1)     # "H3 (0)": id and number of assumptions, simplest first
+
+
 class DecisionBrief(Strict):
     case_id: str
     mode: Mode
+    occam: Optional[BriefOccam] = None        # (0) — None only in briefs issued before it existed
     intent: str                               # (1)
     question: str                             # (2)
     key_facts: List[Statement]                # (3)
@@ -529,6 +558,14 @@ class DecisionBrief(Strict):
     ooda_trigger: str                         # (11)
     aar_date: date                            # no brief without its after-action date
     assessment: str
+
+    @model_serializer(mode="wrap")
+    def _keep_old_hashes(self, handler: Any) -> Dict[str, Any]:
+        """A brief issued before the Occam opening keeps the bytes, so its receipt still verifies."""
+        data = handler(self)
+        if self.occam is None:
+            data.pop("occam", None)
+        return data
 
     @model_validator(mode="after")
     def _standard_has_leader(self) -> "DecisionBrief":
@@ -647,6 +684,7 @@ class CaseFile(Strict):
     lessons_pack_hash: Optional[str] = None
     lessons_loaded: List[str] = Field(default_factory=list)
     hypotheses: List[Hypothesis] = Field(default_factory=list)
+    occam: Optional[OccamAnswer] = None
     evidence: List[Evidence] = Field(default_factory=list)
     blinding: Optional[Blinding] = None
     matrices: List[ScorerMatrix] = Field(default_factory=list)   # as received: blinded
