@@ -171,6 +171,16 @@ def _red_team() -> Dict[str, Any]:
     }
 
 
+def _occam() -> Dict[str, Any]:
+    return {
+        "hypothesis": "H1",
+        "answer": "Sell twelve pilot seats first.",
+        "holds_if": "Cold customers want the channel.",
+        "not_enough_if": "Only friends buy.",
+        "passed_over": {"H3": "waiting tells us nothing about demand", "H2": "it rests on the partner's pipeline"},
+    }
+
+
 def _prose() -> Dict[str, Any]:
     return {
         "least_disproved_reason": "",
@@ -189,6 +199,7 @@ def _prose() -> Dict[str, Any]:
 
 STAFF_STAGES = [
     ("hypotheses", _hypotheses),
+    ("occam", _occam),
     ("assumptions", _assumptions),
     ("evidence", _evidence),
     ("estimate", lambda: _estimate(78)),
@@ -212,6 +223,17 @@ async def _run_staff_stages(mcp_ok, case_id: str, extra_hyp: bool = False) -> No
             "case_id": case_id,
             "stage": "hypotheses_add",
             "payload": _extra_hypothesis_list(),
+            "by": "mcp-staff-client",
+            "role": "staff",
+            "family": "test-staff",
+        })
+        # H4 needs fewer assumptions than H1, so the Occam answer has to say why it is passed over.
+        occam = _occam()
+        occam["passed_over"]["H4"] = "a sandbox shows use, not willingness to pay"
+        await mcp_ok("vis-step", {
+            "case_id": case_id,
+            "stage": "occam",
+            "payload": occam,
             "by": "mcp-staff-client",
             "role": "staff",
             "family": "test-staff",

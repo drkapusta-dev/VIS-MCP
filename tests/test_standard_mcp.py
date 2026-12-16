@@ -179,6 +179,16 @@ def _std_red_team(label: str) -> Dict[str, Any]:
     }
 
 
+def _std_occam() -> Dict[str, Any]:
+    return {
+        "hypothesis": "H1",
+        "answer": "Move one module first, behind shadow traffic.",
+        "holds_if": "A staged cutover keeps latency flat.",
+        "not_enough_if": "The modules cannot be separated.",
+        "passed_over": {"H3": "the load grows before the next window"},
+    }
+
+
 def _std_prose() -> Dict[str, Any]:
     return {
         "least_disproved_reason": "H1 is the only option uncontradicted across all three independent evidence channels.",
@@ -287,6 +297,7 @@ def test_emit_to_sink_noop_file_and_http_mock_transport(tmp_path, monkeypatch):
     vis_case.submit_stage(store, "std-sink", "estimate", 86, "hydrogen", "red_team", "google-hydrogen", now=T0)
     vis_case.submit_stage(store, "std-sink", "red_team", _std_red_team("n"), "neon", "red_team", "google-neon", now=T0)
     vis_case.submit_stage(store, "std-sink", "red_team", _std_red_team("h"), "hydrogen", "red_team", "google-hydrogen", now=T0)
+    vis_case.submit_stage(store, "std-sink", "occam", _std_occam(), RECOMMENDER, "staff", "custom-staff", now=T0)
     vis_case.submit_stage(store, "std-sink", "prose", _std_prose(), RECOMMENDER, "staff", "custom-staff", now=T0)
     vis_case.gate_case(store, "std-sink", now=T0)
     vis_case.decide_case(store, "std-sink", "GO", OWNER, "evidence strong", now=T0)
@@ -421,6 +432,10 @@ async def test_stdio_standard_irreversible_full_lifecycle_with_evidence_sink(tmp
         await ok("vis-step", {
             "case_id": case_id, "stage": "human_hand", "payload": {"note": "owner review"},
             "by": OWNER, "role": "human", "family": "human",
+        })
+        await ok("vis-step", {
+            "case_id": case_id, "stage": "occam", "payload": _std_occam(),
+            "by": "staff", "role": "staff", "family": "custom-staff",
         })
         await ok("vis-step", {
             "case_id": case_id, "stage": "prose", "payload": _std_prose(),

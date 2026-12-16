@@ -320,7 +320,8 @@ VIS_TOOLS = [
         name="vis-step",
         description="Fill one stage of a case. Either hand in `payload` (with by/role/family), or set `draft_with` "
                     "to model ids and VIS asks those models, validates their JSON and stores it marked with who "
-                    "answered. Stages: hypotheses, hypotheses_add, assumptions, evidence, blinding (pure code; "
+                    "answered. Stages: hypotheses, hypotheses_add, occam (what the brief opens with: hypothesis, answer ≤ 2 "
+                    "sentences, holds_if, not_enough_if, passed_over {simpler id: why not enough}), assumptions, evidence, blinding (pure code; "
                     "generates deterministic X1..Xn blinding and returns the blinded view), matrix (blinded ACH "
                     "cells keyed by evidence id -> X1..Xn), estimate, red_team, human_hand (decision owner only, "
                     "role='human'), prose (the brief's text). Returns the stage's checks.",
